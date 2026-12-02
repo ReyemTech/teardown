@@ -17,6 +17,12 @@ from .models import EvidenceInfo
 from .safety import safe_headers, safe_url
 
 _SENSITIVE_BODY = re.compile(rb"(?i)(?:api[_-]?key|secret|token|password|authorization|bearer|private[_-]?key|session[_-]?id|code|state|ticket|assertion|samlresponse|nonce|csrf)\s*[=:]\s*[^\s,;<>]{4,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
+_QUOTED_CREDENTIAL = re.compile(
+    rb"(?i)[\"'](?:api[_-]?key|(?:client|private)[_-]?secret|secret|"
+    rb"(?:access|refresh|id)[_-]?token|token|password|authorization|"
+    rb"private[_-]?key|session[_-]?id|credential)[\"']\s*[:=]\s*"
+    rb"(?:[\"'][^\"']+[\"']|[^\s,;<>\"']{4,})"
+)
 _KNOWN_TOKENS = re.compile(rb"\b(?:sk_(?:live|test)_[A-Za-z0-9]{8,}|rk_(?:live|test)_[A-Za-z0-9]{8,}|phc_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b")
 
 
@@ -25,7 +31,8 @@ def _sha(data: bytes) -> str:
 
 
 def contains_secret(data: bytes) -> bool:
-    if _SENSITIVE_BODY.search(data) or _KNOWN_TOKENS.search(data):
+    if (_SENSITIVE_BODY.search(data) or _QUOTED_CREDENTIAL.search(data)
+            or _KNOWN_TOKENS.search(data)):
         return True
     if len(data) > 8_000_000 or b"\x00" in data[:4096]:
         return False

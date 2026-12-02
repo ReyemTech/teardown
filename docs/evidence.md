@@ -16,7 +16,11 @@ and 390-pixel full-page PNGs and PDF. It records explicit errors if Chromium or
 a page capture fails. Browser fetches are distinct from the scanner WARC and
 are not guaranteed to be replayable from it alone. Browser requests share the
 scanner's token-bucket pace; the browser enforces its own 60-request cap and
-same-host route guard. Browser transport concurrency remains Chromium-managed.
+same-host route guard. Redirects are fetched one hop at a time with a 10-hop
+cap, and every hop is checked and paced. A redirect that sets a cookie or
+changes hosts or schemes is blocked. Browser resources over 4 MB are not
+fulfilled; Playwright may buffer a response before its size can be checked.
+Browser transport concurrency remains Chromium-managed.
 The route aborts requests carrying Cookie or Authorization headers and requests
 whose URL matches cookies set during navigation. Navigation also rejects
 credential-bearing query or fragment parameters.

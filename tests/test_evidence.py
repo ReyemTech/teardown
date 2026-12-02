@@ -9,9 +9,9 @@ import zipfile
 import httpx
 import pytest
 
-from teardown.evidence import EvidenceStore, timestamp_request
+from teardown.evidence import EvidenceStore, contains_secret, timestamp_request
 from teardown.evidence_capture import _allowed, capture_host
-from teardown.evidence_browser import browser_request_allowed
+from teardown.evidence_browser import BrowserRequestGuard, browser_request_allowed
 from teardown.evidence_extract import extract_page
 from teardown.diff import diff_results
 from teardown.http_client import HttpClient
@@ -43,6 +43,32 @@ def test_store_records_hashes_and_omits_sensitive_body(tmp_path):
         records = list(ArchiveIterator(stream))
     assert [record.rec_type for record in records] == ["request", "response", "request", "response"]
     assert info.manifest_sha256
+
+
+def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
+    secret = b"correct-horse-battery-staple"
+    body = b'{"password":"' + secret + b'"}'
+    assert contains_secret(body)
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/config", "GET", 200,
+                      {"content-type": "application/json"}, body)
+    assert store.save_bytes("page.html", b"<script>" + body + b"</script>") is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert secret not in (store.root / "manifest.json").read_bytes()
+    assert secret not in (store.root / "responses.warc").read_bytes()
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(secret not in archive.read(name) for name in archive.namelist())
+
+
+@pytest.mark.parametrize("body", [
+    b'{"password": "correct-horse-battery-staple"}',
+    b"{'api_key': 'long-secret-value'}",
+    b'{"client_secret":"long-secret-value"}',
+    b'{"password":"abc"}',
+])
+def test_quoted_credential_fields_are_sensitive(body):
+    assert contains_secret(body)
 
 
 def test_store_budget_marks_omissions(tmp_path):
@@ -112,6 +138,126 @@ def test_browser_request_guard_rejects_credentials():
     assert not browser_request_allowed("https://example.com/", "GET", {"X-Session-ID": "privatecredential"}, host)
     assert not browser_request_allowed("https://example.com/", "GET", {}, host,
                                        cookies_present=True)
+
+
+class _BrowserRequest:
+    url = "https://example.com/"
+    method = "GET"
+
+    async def all_headers(self):
+        return {"accept": "text/html"}
+
+
+class _BrowserContext:
+    def __init__(self):
+        self.cookie_urls = set()
+
+    async def cookies(self, url):
+        return [{"name": "session"}] if url in self.cookie_urls else []
+
+
+class _BrowserResponse:
+    def __init__(self, status, headers=None, body=b""):
+        self.status = status
+        self.headers = headers or {}
+        self._body = body
+
+    async def body(self):
+        return self._body
+
+    async def dispose(self):
+        pass
+
+
+class _BrowserRoute:
+    request = _BrowserRequest()
+
+    def __init__(self, responses, context):
+        self.responses = responses
+        self.context = context
+        self.fetched = []
+        self.aborted = False
+        self.fulfilled = None
+
+    async def fetch(self, **kwargs):
+        self.fetched.append(kwargs)
+        response = self.responses.pop(0)
+        if "set-cookie" in response.headers:
+            from urllib.parse import urljoin
+            self.context.cookie_urls.add(urljoin(kwargs["url"], response.headers["location"]))
+        return response
+
+    async def abort(self):
+        self.aborted = True
+
+    async def fulfill(self, **kwargs):
+        self.fulfilled = kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location,cookie", [
+    ("https://evil.example/escape", False),
+    ("/private", True),
+])
+async def test_browser_redirect_blocks_scope_and_cookies(location, cookie):
+    context = _BrowserContext()
+    headers = {"location": location}
+    if cookie:
+        headers["set-cookie"] = "session=private"
+    route = _BrowserRoute([_BrowserResponse(302, headers)], context)
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    guard = BrowserRequestGuard(context, "example.com", store, pace=lambda: _no_wait())
+    await guard.handle(route)
+    assert route.aborted
+    assert not route.fulfilled
+    assert len(route.fetched) == 1
+    assert route.fetched[0]["max_redirects"] == 0
+    assert store.errors
+
+
+async def _no_wait():
+    pass
+
+
+@pytest.mark.asyncio
+async def test_browser_same_host_redirect_checks_each_hop_and_fulfills():
+    context = _BrowserContext()
+    route = _BrowserRoute([
+        _BrowserResponse(302, {"location": "/home"}),
+        _BrowserResponse(200, {"content-type": "text/html"}, b"<h1>Public</h1>"),
+    ], context)
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    waits = []
+
+    async def pace():
+        waits.append(1)
+
+    guard = BrowserRequestGuard(context, "example.com", store, pace=pace)
+    await guard.handle(route)
+    assert not route.aborted
+    assert route.fulfilled["body"] == b"<h1>Public</h1>"
+    assert [item["url"] for item in route.fetched] == [
+        "https://example.com/", "https://example.com/home"]
+    assert len(waits) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers,body", [
+    ({"content-length": "4000001"}, b""),
+    ({}, b"x" * 4_000_001),
+])
+async def test_browser_resource_limit_aborts_before_fulfill(headers, body):
+    context = _BrowserContext()
+    route = _BrowserRoute([_BrowserResponse(200, headers, body)], context)
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    guard = BrowserRequestGuard(context, "example.com", store, pace=_no_wait)
+    await guard.handle(route)
+    assert route.aborted
+    assert route.fulfilled is None
+    assert store.errors == ["Chromium resource blocked: size cap"]
 
 
 @pytest.mark.asyncio
