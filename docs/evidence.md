@@ -21,7 +21,10 @@ same-host route guard. Browser transport concurrency remains Chromium-managed.
 The scanner crawls at most five same-host HTML pages per host, at depth 1 by
 default, and fetches at most 30 discovered or standard assets per host. It
 never follows discovered links containing credential query keys, submits
-forms, logs in, or probes API paths inferred from source maps. Network snapshots
+forms, logs in, or probes API paths inferred from source maps. It fetches
+`robots.txt` before expanding linked pages, honors available disallow rules,
+and records an unavailable state before failing open when the file cannot be
+read. Evidence requests block cross-host redirects. Network snapshots
 include observed DNS/routing data and bounded DNS record queries. TLS stores
 the verified chain when exposed by the HTTP transport, or the leaf certificate
 with a clear fallback state. The external egress-IP lookup is opt-in.
@@ -31,8 +34,9 @@ physical server.
 Set `--evidence-max-mb` (default 100, minimum 1) or `--evidence-depth` (0–2) to change
 bounds; `--no-evidence` disables the bundle. `--no-artifacts` also omits source
 map responses from the WARC. The manifest lists each file's SHA-256 and each
-response's raw transfer SHA-256 separately from the stored hash. Gzip, deflate,
-and Brotli responses are decoded within the response cap for secret inspection.
+response's raw transfer SHA-256 separately from the stored hash. The scanner
+requests gzip or deflate and decodes either within the response cap for secret
+inspection. An unexpected Brotli or other unsupported encoding is omitted.
 Original encoded transfer bytes are retained only when decoding completes and
 the inspected content is safe. Unrecognized, incomplete, or unsafe encoded
 bodies are omitted; budget omissions and truncations are

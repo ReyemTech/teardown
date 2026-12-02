@@ -6,11 +6,11 @@ import gzip
 import os
 import zipfile
 
-import brotli
 import httpx
 import pytest
 
 from teardown.evidence import EvidenceStore, timestamp_request
+from teardown.evidence_capture import capture_host
 from teardown.diff import diff_results
 from teardown.http_client import HttpClient
 from teardown.models import HostTeardown
@@ -104,11 +104,9 @@ async def test_http_capture_records_redirect_hops_and_bypasses_cache(tmp_path):
     (b"<html>safe page</html>", "stored"),
     (b"<html>api_key=supersecretvalue</html>", "omitted-sensitive"),
 ])
-@pytest.mark.parametrize("encoding,compress", [("gzip", gzip.compress),
-                                                ("br", brotli.compress)])
-async def test_encoded_response_is_inspected_before_raw_storage(tmp_path, html,
-                                                                expected_state, encoding, compress):
-    compressed = compress(html)
+async def test_gzip_response_is_inspected_before_raw_storage(tmp_path, html,
+                                                             expected_state):
+    compressed = gzip.compress(html)
 
     class Bytes(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -118,8 +116,9 @@ async def test_encoded_response_is_inspected_before_raw_storage(tmp_path, html,
             pass
 
     def handler(request):
+        assert request.headers["accept-encoding"] == "gzip, deflate"
         return httpx.Response(200, headers={"content-type": "text/html",
-                                            "content-encoding": encoding}, stream=Bytes())
+                                            "content-encoding": "gzip"}, stream=Bytes())
 
     store = EvidenceStore(tmp_path / "evidence")
     async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
@@ -132,6 +131,48 @@ async def test_encoded_response_is_inspected_before_raw_storage(tmp_path, html,
     store.finalize()
     warc = (store.root / "responses.warc").read_bytes()
     assert (compressed in warc) == (expected_state == "stored")
+
+
+@pytest.mark.asyncio
+async def test_unexpected_brotli_is_omitted_without_decoding(tmp_path):
+    class Bytes(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"uninspected compressed bytes"
+
+        async def aclose(self):
+            pass
+
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(lambda request: httpx.Response(
+                              200, headers={"content-encoding": "br"}, stream=Bytes()))) as client:
+        result = await client.get("https://example.com/")
+    assert result.error
+    assert store.responses[0]["body_state"] == "omitted-uninspected"
+    assert store.responses[0]["stored_size"] == 0
+
+
+@pytest.mark.asyncio
+async def test_gzip_expansion_over_limit_is_omitted(tmp_path):
+    compressed = gzip.compress(b"A" * 2_000_000)
+
+    class Bytes(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield compressed
+
+        async def aclose(self):
+            pass
+
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          max_response_bytes=4096,
+                          transport=httpx.MockTransport(lambda request: httpx.Response(
+                              200, headers={"content-encoding": "gzip"}, stream=Bytes()))) as client:
+        result = await client.get("https://example.com/")
+    assert len(result.text) <= 4096
+    assert result.error
+    assert store.responses[0]["body_state"] == "omitted-uninspected"
+    assert store.responses[0]["stored_size"] == 0
 
 
 @pytest.mark.asyncio
@@ -212,3 +253,47 @@ async def test_evidence_external_hosts_are_narrowly_allowlisted():
     assert bad.status is None
     assert rdap.status == 200
     assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+async def test_linked_page_crawl_honors_robots_disallow(tmp_path):
+    from teardown.http_client import FetchResponse
+
+    class Fetcher:
+        def __init__(self):
+            self.calls = []
+
+        async def get(self, url, **kwargs):
+            self.calls.append(url)
+            text = {
+                "https://example.com/robots.txt": "User-agent: *\nDisallow: /private\n",
+                "https://example.com/": '<a href="/private">Private</a><a href="/about">About</a>',
+                "https://example.com/about": "<h1>About</h1>",
+            }.get(url)
+            return FetchResponse(url=url, final_url=url, status=200 if text is not None else None,
+                                 headers={"content-type": "text/html"}, text=text or "")
+
+    fetcher = Fetcher()
+    store = EvidenceStore(tmp_path / "evidence")
+    crawl = await capture_host("https://example.com/", fetcher, store, browser=False)
+    assert crawl["robots_state"] == "observed"
+    assert "https://example.com/private" not in fetcher.calls
+    assert "https://example.com/about" in fetcher.calls
+    assert fetcher.calls[0] == "https://example.com/robots.txt"
+    assert json.loads((store.root / "hosts/example.com/crawl.json").read_text())["robots_state"] == "observed"
+
+
+@pytest.mark.asyncio
+async def test_evidence_request_blocks_cross_host_redirect():
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(302, headers={"location": "https://other.example.com/page"})
+
+    async with HttpClient(root_domain="example.com", retries=0,
+                          transport=httpx.MockTransport(handler)) as client:
+        response = await client.get("https://example.com/about", same_host_redirects=True)
+    assert response.status is None
+    assert response.error == "out-of-scope redirect blocked"
+    assert seen == ["https://example.com/about"]

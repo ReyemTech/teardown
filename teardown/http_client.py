@@ -53,15 +53,6 @@ def _decode_transfer(raw: bytes, encoding: str, limit: int) -> tuple[bytes, bool
                 except zlib.error:
                     continue
             return b"", False
-        if encoding == "br":
-            import brotli
-            decoder = brotli.Decompressor()
-            decoded = bytearray()
-            for offset in range(0, len(raw), 16_384):
-                decoded.extend(decoder.process(raw[offset:offset + 16_384]))
-                if len(decoded) > limit:
-                    return bytes(decoded[:limit]), False
-            return bytes(decoded), bool(decoder.is_finished())
     except Exception:
         return b"", False
     return b"", False
@@ -144,7 +135,7 @@ class HttpClient:
         self._client = httpx.AsyncClient(
             follow_redirects=False,
             timeout=timeout,
-            headers={"User-Agent": USER_AGENT},
+            headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate"},
             verify=True,
             transport=transport,
         )
@@ -215,11 +206,14 @@ class HttpClient:
         return records
 
     async def request(self, method: str, url: str, **kwargs) -> FetchResponse:
+        same_host_redirects = bool(kwargs.pop("same_host_redirects", False))
         requested_host = urlsplit(url).hostname
 
         def allowed(candidate: str, *, external: bool = False) -> bool:
             parts = urlsplit(candidate)
             if parts.scheme not in ("http", "https"):
+                return False
+            if same_host_redirects and parts.hostname != requested_host:
                 return False
             if external:
                 if parts.scheme != "https" or parts.hostname != requested_host:
