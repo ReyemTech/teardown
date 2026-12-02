@@ -10,11 +10,14 @@ import httpx
 import pytest
 
 from teardown.evidence import EvidenceStore, timestamp_request
-from teardown.evidence_capture import capture_host
+from teardown.evidence_capture import _allowed, capture_host
+from teardown.evidence_browser import browser_request_allowed
+from teardown.evidence_extract import extract_page
 from teardown.diff import diff_results
 from teardown.http_client import HttpClient
 from teardown.models import HostTeardown
 from teardown.network import evidence_network_snapshot
+from teardown.safety import safe_url
 
 
 def test_store_records_hashes_and_omits_sensitive_body(tmp_path):
@@ -78,6 +81,35 @@ def test_warc_request_keeps_safe_query_and_omits_secret_query(tmp_path):
     warc = (store.root / "responses.warc").read_bytes()
     assert b"GET /?page=2&token=%5BREDACTED%5D HTTP/1.1" in warc
     assert b"privatevalue" not in warc
+
+
+def test_oauth_links_are_redacted_and_excluded_from_identifiers():
+    oauth = "https://example.com/callback?code=secretcode123&state=statevalue123"
+    assert "secretcode123" not in safe_url(oauth)
+    assert not _allowed(oauth, "example.com")
+    assert not _allowed("https://example.com/#access_token=fragmentsecret", "example.com")
+    extracted = extract_page(
+        '<a href="/callback?code=secretcode123&state=statevalue123">Login</a>'
+        '<a href="/about">About</a>'
+        '<img src="/image.png?ticket=private-ticket">',
+        "https://example.com/",
+    )
+    encoded = json.dumps(extracted)
+    assert "secretcode123" not in encoded
+    assert "statevalue123" not in encoded
+    assert "private-ticket" not in encoded
+    assert extracted["links"] == ["https://example.com/about"]
+
+
+def test_browser_request_guard_rejects_credentials():
+    host = "example.com"
+    assert browser_request_allowed("https://example.com/", "GET", {}, host)
+    assert not browser_request_allowed("https://example.com/?code=private", "GET", {}, host)
+    assert not browser_request_allowed("https://example.com/#access_token=private", "GET", {}, host)
+    assert not browser_request_allowed("https://example.com/", "GET", {"Cookie": "sid=private"}, host)
+    assert not browser_request_allowed("https://example.com/", "GET", {"Authorization": "Bearer private"}, host)
+    assert not browser_request_allowed("https://example.com/", "GET", {}, host,
+                                       cookies_present=True)
 
 
 @pytest.mark.asyncio
@@ -284,16 +316,73 @@ async def test_linked_page_crawl_honors_robots_disallow(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_evidence_request_blocks_cross_host_redirect():
+async def test_evidence_request_keeps_liveness_but_omits_cross_host_response(tmp_path):
     seen = []
 
     def handler(request):
         seen.append(str(request.url))
-        return httpx.Response(302, headers={"location": "https://other.example.com/page"})
+        if request.url.host == "example.com":
+            return httpx.Response(302, headers={"location": "https://www.example.com/page"})
+        return httpx.Response(200, text="www content")
+
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(handler)) as client:
+        response = await client.get("https://example.com/about")
+    assert response.status == 200
+    assert response.final_url == "https://www.example.com/page"
+    assert seen == ["https://example.com/about", "https://www.example.com/page"]
+    assert [item["body_state"] for item in store.responses] == ["stored", "omitted-cross-host"]
+    store.finalize()
+    assert b"www content" not in (store.root / "responses.warc").read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_explicit_same_host_crawl_request_blocks_redirect(tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(302, headers={"location": "https://www.example.com/page"})
 
     async with HttpClient(root_domain="example.com", retries=0,
+                          evidence_sink=EvidenceStore(tmp_path / "evidence"),
                           transport=httpx.MockTransport(handler)) as client:
         response = await client.get("https://example.com/about", same_host_redirects=True)
     assert response.status is None
     assert response.error == "out-of-scope redirect blocked"
     assert seen == ["https://example.com/about"]
+
+
+@pytest.mark.asyncio
+async def test_http_client_rejects_url_credentials():
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        return httpx.Response(200, text="unexpected")
+
+    async with HttpClient(root_domain="example.com", retries=0,
+                          transport=httpx.MockTransport(handler)) as client:
+        response = await client.get("https://user:password@example.com/")
+    assert response.status is None
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_graphql_post_is_omitted_from_warc(tmp_path):
+    store = EvidenceStore(tmp_path / "evidence")
+
+    def handler(request):
+        assert request.method == "POST"
+        return httpx.Response(200, json={"data": {"__schema": {"queryType": {"name": "Query"}}}})
+
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(handler)) as client:
+        response = await client.request("POST", "https://example.com/graphql",
+                                        json={"query": "{__schema{queryType{name}}}"})
+    assert response.status == 200
+    assert "__schema" in response.text
+    assert store.responses[0]["body_state"] == "omitted-non-get-head"
+    store.finalize()
+    assert not (store.root / "responses.warc").exists()

@@ -11,7 +11,7 @@ from .evidence import EvidenceStore, contains_secret
 from .evidence_browser import capture_browser
 from .evidence_extract import extract_page
 from .http_client import Fetcher, FetchResponse, USER_AGENT
-from .safety import safe_url
+from .safety import has_sensitive_query, safe_url
 
 _PRIORITY = ("about", "pricing", "terms", "privacy", "contact")
 _STATIC_PATHS = ("/sitemap.xml", "/.well-known/security.txt", "/favicon.ico")
@@ -20,7 +20,7 @@ _STATIC_PATHS = ("/sitemap.xml", "/.well-known/security.txt", "/favicon.ico")
 def _allowed(url: str, host: str) -> bool:
     parsed = urlsplit(url)
     return (parsed.scheme in {"http", "https"} and parsed.hostname == host
-            and len(url) <= 2048 and safe_url(url) == url
+            and len(url) <= 2048 and not has_sensitive_query(url) and safe_url(url) == url
             and not parsed.username and not parsed.password)
 
 

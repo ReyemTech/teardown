@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from .models import EvidenceInfo
 from .safety import safe_headers, safe_url
 
-_SENSITIVE_BODY = re.compile(rb"(?i)(?:api[_-]?key|secret|token|password|authorization|bearer|private[_-]?key|session[_-]?id)\s*[=:]\s*[^\s,;<>]{4,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
+_SENSITIVE_BODY = re.compile(rb"(?i)(?:api[_-]?key|secret|token|password|authorization|bearer|private[_-]?key|session[_-]?id|code|state|ticket|assertion|samlresponse|nonce|csrf)\s*[=:]\s*[^\s,;<>]{4,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
 _KNOWN_TOKENS = re.compile(rb"\b(?:sk_(?:live|test)_[A-Za-z0-9]{8,}|rk_(?:live|test)_[A-Za-z0-9]{8,}|phc_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b")
 
 
@@ -105,6 +105,9 @@ class EvidenceStore:
             self.unlisted_response_count += 1
             self.omitted_count += 1
             return
+        if method.upper() not in {"GET", "HEAD"}:
+            self.record_omission(url, method, status, "omitted-non-get-head")
+            return
         if not self.include_source_maps and urlsplit(safe).path.endswith(".map"):
             self.omitted_count += 1
             self.responses.append({"url": safe, "method": method, "status": status,
@@ -171,6 +174,17 @@ class EvidenceStore:
         if entry["body_state"].startswith("omitted"):
             self.omitted_count += 1
         self.responses.append(entry)
+
+    def record_omission(self, url: str, method: str, status: int,
+                        reason: str) -> None:
+        """Disclose a fetched response deliberately excluded from the WARC."""
+        if len(self.responses) >= min(1000, self.max_bytes // 10_000):
+            self.unlisted_response_count += 1
+        else:
+            self.responses.append({"url": (safe_url(url) or "")[:2048],
+                                   "method": method.upper(), "status": status,
+                                   "body_state": reason, "stored_size": 0})
+        self.omitted_count += 1
 
     def finalize(self) -> EvidenceInfo:
         if self._warc.tell():

@@ -6,7 +6,7 @@ import re
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
-from .safety import safe_text, safe_url
+from .safety import has_sensitive_query, safe_text, safe_url
 
 
 class _Page(HTMLParser):
@@ -50,11 +50,25 @@ def extract_page(html: str, url: str) -> dict:
     identifiers = {name: sorted(set(re.findall(pattern, text if name != "analytics_ids" else html,
                                               flags=re.IGNORECASE)))[:30]
                    for name, pattern in patterns.items()}
-    social = [safe_url(urljoin(url, link)) for link in parser.links
-              if urlsplit(urljoin(url, link)).hostname in
+    def public_links(values: list[str], limit: int) -> list[str]:
+        result = []
+        for raw in values[:limit]:
+            candidate = urljoin(url, raw)
+            parts = urlsplit(candidate)
+            if (parts.scheme not in {"http", "https"} or parts.username or parts.password or
+                    has_sensitive_query(candidate) or len(candidate) > 2048):
+                continue
+            clean = safe_url(candidate)
+            if clean:
+                result.append(clean)
+        return result
+
+    links = public_links(parser.links, 100)
+    assets = public_links(parser.assets, 150)
+    social = [link for link in links
+              if urlsplit(link).hostname in
               {"linkedin.com", "www.linkedin.com", "facebook.com", "www.facebook.com",
                "instagram.com", "www.instagram.com", "x.com", "twitter.com"}]
     identifiers["social_links"] = sorted(set(filter(None, social)))[:30]
     return {"source_url": safe_url(url), "visible_text": safe_text(text),
-            "identifiers": identifiers, "links": parser.links[:100],
-            "assets": parser.assets[:150]}
+            "identifiers": identifiers, "links": links, "assets": assets}

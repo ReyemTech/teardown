@@ -211,7 +211,7 @@ class HttpClient:
 
         def allowed(candidate: str, *, external: bool = False) -> bool:
             parts = urlsplit(candidate)
-            if parts.scheme not in ("http", "https"):
+            if parts.scheme not in ("http", "https") or parts.username or parts.password:
                 return False
             if same_host_redirects and parts.hostname != requested_host:
                 return False
@@ -271,13 +271,19 @@ class HttpClient:
                             )
                             inspection_complete = not truncated and decoded_complete
                             if self._evidence_sink is not None:
-                                self._evidence_sink.record_http(
-                                    str(resp.url), method.upper(), resp.status_code,
-                                    dict(resp.headers), raw, truncated=truncated,
-                                    inspected_body=decoded if inspection_complete else None,
-                                    inspection_complete=inspection_complete,
-                                    request_headers=dict(resp.request.headers),
-                                )
+                                if urlsplit(str(resp.url)).hostname != requested_host:
+                                    self._evidence_sink.record_omission(
+                                        str(resp.url), method.upper(), resp.status_code,
+                                        "omitted-cross-host",
+                                    )
+                                else:
+                                    self._evidence_sink.record_http(
+                                        str(resp.url), method.upper(), resp.status_code,
+                                        dict(resp.headers), raw, truncated=truncated,
+                                        inspected_body=decoded if inspection_complete else None,
+                                        inspection_complete=inspection_complete,
+                                        request_headers=dict(resp.request.headers),
+                                    )
                             if resp.is_redirect and "location" in resp.headers:
                                 chain.append(resp.status_code)
                                 destination = urljoin(current, resp.headers["location"])

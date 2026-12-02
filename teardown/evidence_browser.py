@@ -8,6 +8,18 @@ from collections.abc import Awaitable, Callable
 
 from .evidence import EvidenceStore, contains_secret
 from .http_client import USER_AGENT
+from .safety import has_sensitive_query
+
+
+def browser_request_allowed(url: str, method: str, headers: dict[str, str],
+                            host: str, *, cookies_present: bool = False) -> bool:
+    """Fail closed on credential-bearing browser requests."""
+    parts = urlsplit(url)
+    sensitive_headers = {"cookie", "authorization", "proxy-authorization", "x-api-key"}
+    return (method in {"GET", "HEAD"} and parts.scheme in {"http", "https"}
+            and parts.hostname == host and not parts.username and not parts.password
+            and not has_sensitive_query(url) and not cookies_present
+            and not any(key.lower() in sensitive_headers for key in headers))
 
 
 async def capture_browser(url: str, store: EvidenceStore, prefix: str,
@@ -20,6 +32,9 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
         store.errors.append("Playwright unavailable; install tech-teardown[evidence]")
         return
     host = urlsplit(url).hostname
+    if not host or not browser_request_allowed(url, "GET", {}, host):
+        store.errors.append("Chromium navigation blocked: unsafe URL")
+        return
     try:
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
@@ -33,10 +48,18 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             async def route_request(route):
                 nonlocal requests
                 request = route.request
-                parsed = urlsplit(request.url)
-                if (request.method not in {"GET", "HEAD"} or
-                    parsed.scheme not in {"http", "https"} or parsed.hostname != host or
-                    requests >= 60):
+                try:
+                    headers = await request.all_headers()
+                    cookies_present = bool(await context.cookies(request.url))
+                except Exception:
+                    store.errors.append("Chromium request blocked: headers or cookies unavailable")
+                    await route.abort()
+                    return
+                if (requests >= 60 or not browser_request_allowed(
+                    request.url, request.method, headers, host,
+                    cookies_present=cookies_present,
+                )):
+                    store.errors.append("Chromium request blocked: credential, scope, method, or request cap")
                     await route.abort()
                     return
                 async with lock:

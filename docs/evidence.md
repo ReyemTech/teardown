@@ -17,6 +17,9 @@ a page capture fails. Browser fetches are distinct from the scanner WARC and
 are not guaranteed to be replayable from it alone. Browser requests share the
 scanner's token-bucket pace; the browser enforces its own 60-request cap and
 same-host route guard. Browser transport concurrency remains Chromium-managed.
+The route aborts requests carrying Cookie or Authorization headers and requests
+whose URL matches cookies set during navigation. Navigation also rejects
+credential-bearing query or fragment parameters.
 
 The scanner crawls at most five same-host HTML pages per host, at depth 1 by
 default, and fetches at most 30 discovered or standard assets per host. It
@@ -24,7 +27,14 @@ never follows discovered links containing credential query keys, submits
 forms, logs in, or probes API paths inferred from source maps. It fetches
 `robots.txt` before expanding linked pages, honors available disallow rules,
 and records an unavailable state before failing open when the file cannot be
-read. Evidence requests block cross-host redirects. Network snapshots
+read. OAuth code, state, ticket and assertion links are excluded from the
+saved link inventory and from crawling. The linked-page crawler blocks
+cross-host redirects. An initial scan redirect to another in-scope host can
+still establish liveness, but its destination response is marked
+`omitted-cross-host` and excluded from that host's WARC. GraphQL POST probes
+may still run for the existing scan contract,
+but their request and response are omitted from the evidence WARC and recorded
+as such in the manifest. Network snapshots
 include observed DNS/routing data and bounded DNS record queries. TLS stores
 the verified chain when exposed by the HTTP transport, or the leaf certificate
 with a clear fallback state. The external egress-IP lookup is opt-in.
