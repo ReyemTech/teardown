@@ -19,7 +19,8 @@ _STATIC_PATHS = ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/f
 def _allowed(url: str, host: str) -> bool:
     parsed = urlsplit(url)
     return (parsed.scheme in {"http", "https"} and parsed.hostname == host
-            and safe_url(url) == url and not parsed.username and not parsed.password)
+            and len(url) <= 2048 and safe_url(url) == url
+            and not parsed.username and not parsed.password)
 
 
 async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,

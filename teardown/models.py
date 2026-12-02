@@ -237,6 +237,7 @@ class NetworkInfo:
 
 @dataclass
 class EvidenceInfo:
+    report_dir: str = ""
     bundle_path: str = ""
     manifest_path: str = ""
     manifest_sha256: str = ""
@@ -249,6 +250,8 @@ class EvidenceInfo:
     content_sha256: str | None = None
     dns_sha256: str | None = None
     certificate_sha256: str | None = None
+    timestamp_request_path: str | None = None
+    trusted_timestamp_state: str = "none"
 
 
 @dataclass

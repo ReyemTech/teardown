@@ -69,18 +69,19 @@ teardown example.com -v                       # host progress
 teardown example.com -vv                      # module and probe progress
 teardown example.com --no-history --no-artifacts --no-cache
 teardown example.com --evidence-depth 2 --evidence-max-mb 200
+teardown example.com --evidence-egress-ip --evidence-tsa-request
 teardown example.com --no-evidence             # disable archival capture
 ```
 
 The default cap is 100 liveness probes and 25 live hosts torn down. The HTTP
 client limits concurrency and request rate, and identifies itself. `--single`
-skips enumeration. Ordinary scans produce two files under
-`~/.teardown/reports/<domain>/`:
+skips enumeration. Ordinary scans produce files under
+`~/.teardown/reports/<domain>/<run-id>/`:
 
 ```text
 <timestamped-name>-teardown.json    versioned ScanResult for programs and agents
 <timestamped-name>-teardown.md      human-readable evidence and task list
-<run-id>/evidence/bundle.zip        private evidence archive and manifest
+evidence/bundle.zip                private evidence archive and manifest
 ```
 
 The Markdown report starts with a deterministic summary, then shows host
@@ -110,6 +111,9 @@ they do not independently prove capture time. Browser captures and public page
 text can contain personal data, so protect the private report directory and
 review a bundle before sharing it. The [evidence guide](docs/evidence.md) lists
 capture and replay limits.
+`--evidence-egress-ip` opts in to one lookup through api.ipify.org.
+`--evidence-tsa-request` creates an RFC 3161 request for manual timestamping;
+Teardown does not submit it to a TSA.
 
 ## MCP: run with `uvx`
 

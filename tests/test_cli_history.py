@@ -74,8 +74,14 @@ def test_cli_default_report_location_and_history_commands(tmp_path, monkeypatch,
     monkeypatch.chdir(tmp_path)
     assert main(["example.com", "--single", "--no-color"]) == 0
     assert main(["example.com", "--single", "--no-color"]) == 0
-    reports = list((tmp_path / "home" / "reports" / "example.com").glob("*.json"))
+    reports = list((tmp_path / "home" / "reports" / "example.com").glob("*/*.json"))
     assert len(reports) == 2
+    for report in reports:
+        evidence = json.loads(report.read_text())["evidence"]
+        assert evidence["report_dir"] == str(report.parent)
+        assert evidence["bundle_path"] == "evidence/bundle.zip"
+        assert (report.parent / evidence["bundle_path"]).exists()
+        assert list(report.parent.glob("*.md"))
     assert not list(tmp_path.glob("*-teardown.json"))
     capsys.readouterr()
 
@@ -96,6 +102,33 @@ def test_verbose_status_stays_on_stderr(tmp_path, monkeypatch, capsys):
     assert json.loads(output.out)["root_domain"] == "example.com"
     assert "example.com" in output.err
     assert "fingerprints" in output.err
+
+
+def test_custom_report_name_and_json_only_evidence_path(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("teardown.cli.HttpClient", OfflineClient)
+    report_dir = tmp_path / "chosen-report"
+    assert main(["example.com", "--single", "--out-dir", str(report_dir),
+                 "--name", "chosen", "--evidence-tsa-request",
+                 "--data-dir", str(tmp_path)]) == 0
+    payload = json.loads((report_dir / "chosen-teardown.json").read_text())
+    assert payload["evidence"]["report_dir"] == str(report_dir)
+    assert (report_dir / payload["evidence"]["bundle_path"]).exists()
+    assert payload["evidence"]["trusted_timestamp_state"] == "request-only-unverified"
+    assert (report_dir / payload["evidence"]["timestamp_request_path"]).exists()
+    capsys.readouterr()
+    assert main(["example.com", "--single", "--json-only", "--out-dir", str(report_dir),
+                 "--data-dir", str(tmp_path)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert (report_dir / payload["evidence"]["manifest_path"]).exists()
+
+
+def test_no_evidence_disables_bundle(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("teardown.cli.HttpClient", OfflineClient)
+    assert main(["example.com", "--single", "--json-only", "--no-evidence",
+                 "--data-dir", str(tmp_path)]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["evidence"] is None
+    assert not list((tmp_path / "reports").rglob("bundle.zip"))
 
 
 @pytest.mark.asyncio

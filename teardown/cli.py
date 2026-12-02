@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from .analyze import analyze_host, build_aggregate
 from .artifacts import ArtifactStore
-from .evidence import EvidenceStore
+from .evidence import EvidenceStore, timestamp_request
 from .evidence_capture import capture_host
 from .enumerate import enumerate_subdomains, probe_live
 from .http_client import Fetcher, FetchResponse, HttpClient
@@ -141,6 +141,8 @@ async def run_scan(
     evidence_max_mb: int = 100,
     evidence_depth: int = 1,
     evidence_base_dir: str | None = None,
+    evidence_tsa_request: bool = False,
+    evidence_egress_ip: bool = False,
 ) -> ScanResult:
     url, _host, root = _normalize(target)
     result = ScanResult(root_domain=root, scanned_at=_now())
@@ -206,7 +208,11 @@ async def run_scan(
                         captured = await capture_host(host_url, client, evidence_store,
                                                       depth=evidence_depth,
                                                       initial_response=response)
-                        snapshot = await evidence_network_snapshot(host, client)
+                        snapshot = await evidence_network_snapshot(
+                            host, client, egress_ip=(evidence_egress_ip and host_url == live[0][0]),
+                            include_ct=(host_url == live[0][0]),
+                            include_rdap=(host_url == live[0][0]),
+                        )
                         snapshot_bytes = json.dumps(snapshot, sort_keys=True).encode()
                         evidence_store.save_bytes(f"hosts/{host_name}/network.json", snapshot_bytes,
                                                   source_url=host_url)
@@ -233,6 +239,15 @@ async def run_scan(
         result.aggregate = build_aggregate(result.hosts)
         if evidence_store:
             result.evidence = evidence_store.finalize()
+            result.evidence.report_dir = str(base)
+            result.evidence.bundle_path = "evidence/bundle.zip"
+            result.evidence.manifest_path = "evidence/manifest.json"
+            if evidence_tsa_request:
+                request_path = evidence_store.root / "timestamp.tsq"
+                request_path.write_bytes(timestamp_request(result.evidence.manifest_sha256))
+                request_path.chmod(0o600)
+                result.evidence.timestamp_request_path = "evidence/timestamp.tsq"
+                result.evidence.trusted_timestamp_state = "request-only-unverified"
             for host in result.hosts:
                 if host.evidence:
                     host.evidence.bundle_path = result.evidence.bundle_path
@@ -278,6 +293,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Maximum stored evidence bytes per run. Default 100 MB.")
     p.add_argument("--evidence-depth", type=_nonnegative_int, default=1,
                    help="Same-host linked-page depth, capped at 2. Default 1.")
+    p.add_argument("--evidence-tsa-request", action="store_true",
+                   help="Write an offline RFC 3161 request for the manifest hash.")
+    p.add_argument("--evidence-egress-ip", action="store_true",
+                   help="Opt in to a public IP lookup via api.ipify.org.")
     p.add_argument("--wordlist", default=None,
                    help="Path to a newline-delimited subdomain wordlist for --active-dns.")
     p.add_argument("--max-hosts", type=_nonnegative_int, default=25,
@@ -380,12 +399,15 @@ def main(argv: list[str] | None = None) -> int:
             evidence_max_mb=args.evidence_max_mb,
             evidence_depth=min(args.evidence_depth, 2),
             evidence_base_dir=args.out_dir,
+            evidence_tsa_request=args.evidence_tsa_request,
+            evidence_egress_ip=args.evidence_egress_ip,
         ))
 
         paths = None
         if not args.json_only:
             if args.out_dir is None:
-                out_dir = ensure_data_home(args.data_dir) / "reports" / root
+                out_dir = (Path(result.evidence.report_dir) if result.evidence else
+                           ensure_data_home(args.data_dir) / "reports" / root)
                 stamp = result.scanned_at.replace(":", "").replace("-", "")
                 basename = f"{args.name or basename}-{stamp}-{uuid4().hex[:8]}"
             else:

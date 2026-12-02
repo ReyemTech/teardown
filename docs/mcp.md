@@ -141,12 +141,15 @@ domain scan can take longer than a host scan; its host and probe caps are tool
 arguments. Clients may need a longer MCP tool timeout for larger domains.
 
 MCP scans use the same bounded collection path as the CLI and save SQLite
-history and sanitized first-party artifacts by default. Add server startup
+history, evidence bundles and sanitized first-party artifacts by default.
+Install Chromium with `python -m playwright install chromium` for visual
+capture. Add server startup
 flags after `teardown-mcp` to change this behavior:
 
 ```bash
 uvx --from 'tech-teardown[mcp]' teardown-mcp --no-history --no-artifacts
 uvx --from 'tech-teardown[mcp]' teardown-mcp --data-dir /path/to/private-data
+uvx --from 'tech-teardown[mcp]' teardown-mcp --evidence-egress-ip --evidence-tsa-request
 ```
 
 ## Streamable HTTP
@@ -170,5 +173,5 @@ put appropriate authentication and transport security in front of it.
   **Streamable HTTP** for the `/mcp` URL. Restart or refresh its MCP list.
 - If a scan seems slow, start with `teardown_host` or lower `max_probes` and
   `max_hosts` for `teardown_domain`.
-- If you need to avoid local scan storage, add `--no-history --no-artifacts`
+- If you need to avoid local scan storage, add `--no-history --no-artifacts --no-evidence`
   to the server command. The response cache is still used by the scan path.

@@ -34,21 +34,34 @@ def contains_secret(data: bytes) -> bool:
                for leak in detect_secret_leaks(data.decode("utf-8", errors="ignore"), ""))
 
 
+def timestamp_request(sha256_hex: str) -> bytes:
+    """Build an offline RFC 3161 TimeStampReq for a manifest digest."""
+    digest = bytes.fromhex(sha256_hex)
+    if len(digest) != 32:
+        raise ValueError("SHA-256 digest required")
+    return (bytes.fromhex("30390201013031300d060960864801650304020105000420")
+            + digest + bytes.fromhex("0101ff"))
+
+
 class EvidenceStore:
     """One scan's evidence. Every saved byte participates in the budget."""
 
     def __init__(self, root: Path, max_bytes: int = 100_000_000,
                  include_source_maps: bool = True) -> None:
+        if max_bytes < 1_000_000:
+            raise ValueError("evidence budget must be at least 1 MB")
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
         self.max_bytes = max_bytes
+        self.payload_limit = max_bytes - max(65_536, max_bytes // 20)
         self.include_source_maps = include_source_maps
         self.used_bytes = 0
         self.files: list[dict[str, Any]] = []
         self.responses: list[dict[str, Any]] = []
         self.errors: list[str] = []
         self.omitted_count = 0
+        self.unlisted_response_count = 0
         self._warc = io.BytesIO()
         self._warc_bytes = 0
         self.captured_at = datetime.now(timezone.utc).isoformat()
@@ -61,13 +74,13 @@ class EvidenceStore:
         original_hash = _sha(data)
         if sanitize and contains_secret(data):
             self.omitted_count += 1
-            self.files.append({"path": name, "source_url": safe_url(source_url),
+            self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
                                "raw_sha256": original_hash, "state": "omitted-sensitive"})
             return None
         reserved = 0 if name == "responses.warc" else self._warc_bytes
-        if len(data) + self.used_bytes + reserved > self.max_bytes:
+        if len(data) + self.used_bytes + reserved > self.payload_limit:
             self.omitted_count += 1
-            self.files.append({"path": name, "source_url": safe_url(source_url),
+            self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
                                "raw_sha256": original_hash, "state": "omitted-budget"})
             return None
         target = self.root / path
@@ -75,7 +88,7 @@ class EvidenceStore:
         target.write_bytes(data)
         os.chmod(target, 0o600)
         self.used_bytes += len(data)
-        self.files.append({"path": name, "source_url": safe_url(source_url),
+        self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
                            "sha256": _sha(data), "raw_sha256": original_hash,
                            "size": len(data), "state": "stored",
                            "safety_note": safety_note or "pattern-screened"})
@@ -86,25 +99,34 @@ class EvidenceStore:
                     request_headers: dict[str, str] | None = None) -> None:
         """Record one fetched redirect or terminal response, without secrets."""
         safe = safe_url(url) or ""
+        if len(self.responses) >= min(1000, self.max_bytes // 10_000):
+            self.unlisted_response_count += 1
+            self.omitted_count += 1
+            return
         if not self.include_source_maps and urlsplit(safe).path.endswith(".map"):
             self.omitted_count += 1
             self.responses.append({"url": safe, "method": method, "status": status,
                                    "raw_sha256": _sha(raw_body),
                                    "body_state": "omitted-no-artifacts"})
             return
-        clean_headers = safe_headers({str(k).lower(): str(v) for k, v in headers.items()})
+        safe = safe[:2048]
+        header_items = list(headers.items())
+        headers_truncated = len(header_items) > 20 or any(len(str(v)) > 200 for _, v in header_items)
+        clean_headers = safe_headers({str(k).lower()[:80]: str(v)[:200]
+                                      for k, v in header_items[:20]})
         sensitive = contains_secret(raw_body)
         encoded = bool(clean_headers.get("content-encoding"))
         state = ("omitted-sensitive" if sensitive else "omitted-encoded" if encoded else
                  "truncated" if truncated else "stored")
         body = b"" if sensitive or encoded else raw_body
-        if len(body) + self.used_bytes + self._warc_bytes + 1024 > self.max_bytes:
+        if len(body) + self.used_bytes + self._warc_bytes + 2048 > self.payload_limit:
             body = b""
             state = "omitted-budget"
         entry = {"url": safe, "method": method, "status": status,
                  "headers": clean_headers, "raw_sha256": _sha(raw_body),
                  "stored_sha256": _sha(body) if body else None,
-                 "body_state": state, "raw_size": len(raw_body), "stored_size": len(body)}
+                 "body_state": state, "raw_size": len(raw_body), "stored_size": len(body),
+                 "headers_truncated": headers_truncated}
         entry["raw_complete"] = not truncated
         try:
             from warcio.statusandheaders import StatusAndHeaders
@@ -127,9 +149,10 @@ class EvidenceStore:
                                                           http_headers=response,
                                                           warc_headers_dict={"X-Evidence-Body-State": state,
                                                                              "X-Evidence-Raw-SHA256": _sha(raw_body)}))
-            if self.used_bytes + self._warc_bytes + block.tell() > self.max_bytes:
+            if self.used_bytes + self._warc_bytes + block.tell() > self.payload_limit:
                 entry["body_state"] = "omitted-budget"
-                self.omitted_count += 1
+                entry["stored_sha256"] = None
+                entry["stored_size"] = 0
                 self.errors.append("WARC record omitted at byte budget")
             else:
                 self._warc.write(block.getvalue())
@@ -144,19 +167,44 @@ class EvidenceStore:
         if self._warc.tell():
             self.save_bytes("responses.warc", self._warc.getvalue(), sanitize=False,
                             safety_note="response bodies sanitized or omitted per response metadata")
-        manifest = {"schema": 1, "captured_at": self.captured_at,
-                    "files": self.files, "responses": self.responses,
-                    "errors": sorted(set(self.errors)), "max_bytes": self.max_bytes}
-        manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode()
         manifest_path = self.root / "manifest.json"
+        bundle = self.root / "bundle.zip"
+        while True:
+            manifest = {"schema": 1, "captured_at": self.captured_at,
+                        "files": self.files, "responses": self.responses,
+                        "errors": sorted(set(self.errors)), "max_bytes": self.max_bytes,
+                        "omitted_count": self.omitted_count,
+                        "unlisted_response_count": self.unlisted_response_count}
+            manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode()
+            package = io.BytesIO()
+            with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for item in self.files:
+                    if item["state"] == "stored" and (self.root / item["path"]).exists():
+                        archive.write(self.root / item["path"], item["path"])
+                archive.writestr("manifest.json", manifest_bytes)
+            if package.tell() <= self.max_bytes:
+                break
+            candidates = [item for item in self.files if item["state"] == "stored"
+                          and item["path"] != "responses.warc"]
+            if not candidates:
+                candidates = [item for item in self.files if item["state"] == "stored"]
+            if not candidates:
+                raise ValueError("manifest alone exceeds evidence budget")
+            item = candidates[-1]
+            (self.root / item["path"]).unlink(missing_ok=True)
+            self.used_bytes -= item.get("size", 0)
+            item["state"] = "omitted-package-budget"
+            item.pop("sha256", None)
+            self.omitted_count += 1
+            self.errors.append("file omitted to fit ZIP byte budget")
+            if item["path"] == "responses.warc":
+                for response in self.responses:
+                    response["body_state"] = "omitted-package-budget"
+                    response["stored_sha256"] = None
+                    response["stored_size"] = 0
         manifest_path.write_bytes(manifest_bytes)
         os.chmod(manifest_path, 0o600)
-        bundle = self.root / "bundle.zip"
-        with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for item in self.files:
-                if item["state"] == "stored" and (self.root / item["path"]).exists():
-                    archive.write(self.root / item["path"], item["path"])
-            archive.write(manifest_path, "manifest.json")
+        bundle.write_bytes(package.getvalue())
         os.chmod(bundle, 0o600)
         return EvidenceInfo(bundle_path=str(bundle), manifest_path=str(manifest_path),
                             manifest_sha256=_sha(manifest_bytes), bundle_sha256=_sha(bundle.read_bytes()),

@@ -195,11 +195,15 @@ class HttpClient:
                     return parts.path in {
                         "/data/network-info/data.json", "/data/as-overview/data.json",
                         "/data/whois/data.json", "/data/maxmind-geo-lite/data.json"}
+                if parts.hostname == "api.ipify.org":
+                    return parts.path == "/" and parts.query == "format=json"
+                if parts.hostname == "rdap.verisign.com":
+                    return parts.path.startswith(("/com/v1/domain/", "/net/v1/domain/"))
                 return parts.hostname in {"crt.sh", "api.certspotter.com", "web.archive.org"}
             return self._root_domain is None or in_scope(candidate, self._root_domain)
 
         external = requested_host in {"crt.sh", "api.certspotter.com", "web.archive.org",
-                                      "stat.ripe.net"}
+                                      "stat.ripe.net", "api.ipify.org", "rdap.verisign.com"}
         if not allowed(url, external=external):
             return FetchResponse(url=safe_url(url) or "", final_url=safe_url(url) or "",
                                  status=None, error="out-of-scope request blocked")
@@ -264,6 +268,26 @@ class HttpClient:
                                 if cert_der:
                                     tls["leaf_sha256"] = hashlib.sha256(cert_der).hexdigest()
                                     tls["leaf_pem"] = ssl.DER_cert_to_PEM_cert(cert_der)
+                                chain_reader = (getattr(ssl_object, "get_verified_chain", None)
+                                                or getattr(getattr(ssl_object, "_sslobj", None),
+                                                           "get_verified_chain", None))
+                                if chain_reader:
+                                    try:
+                                        certs = chain_reader()[:10]
+                                        pem_chain = []
+                                        for item in certs:
+                                            raw_cert = item if isinstance(item, bytes) else item.public_bytes()
+                                            if isinstance(raw_cert, str) and "BEGIN CERTIFICATE" in raw_cert:
+                                                pem_chain.append(raw_cert)
+                                            elif isinstance(raw_cert, bytes) and b"BEGIN CERTIFICATE" in raw_cert:
+                                                pem_chain.append(raw_cert.decode("ascii"))
+                                            elif isinstance(raw_cert, bytes):
+                                                pem_chain.append(ssl.DER_cert_to_PEM_cert(raw_cert))
+                                        if pem_chain:
+                                            tls["verified_chain_pem"] = "\n".join(pem_chain)
+                                            tls["verified_chain_count"] = str(len(pem_chain))
+                                    except Exception:
+                                        pass
                                 if cert.get("notAfter"):
                                     tls["not_after"] = cert["notAfter"]
                                 for part in cert.get("subject", ()):

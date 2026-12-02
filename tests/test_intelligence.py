@@ -331,7 +331,8 @@ def test_mcp_transport_selection(monkeypatch):
                      {"transport": "stdio"}]
     assert settings[-2] == {"history_enabled": False, "artifacts_enabled": True,
                             "evidence_enabled": True, "evidence_max_mb": 100,
-                            "evidence_depth": 1, "data_dir": "/tmp/custom"}
+                            "evidence_depth": 1, "evidence_tsa_request": False,
+                            "evidence_egress_ip": False, "data_dir": "/tmp/custom"}
     assert settings[-1]["artifacts_enabled"] is False
 
 
