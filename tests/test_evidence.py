@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import hashlib
+import gzip
 import os
 import zipfile
 
+import brotli
 import httpx
 import pytest
 
@@ -95,6 +97,60 @@ async def test_http_capture_records_redirect_hops_and_bypasses_cache(tmp_path):
     assert [entry["status"] for entry in store.responses] == [302, 200]
     assert "private" not in json.dumps(store.responses)
     assert not (tmp_path / "cache" / "2026").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("html,expected_state", [
+    (b"<html>safe page</html>", "stored"),
+    (b"<html>api_key=supersecretvalue</html>", "omitted-sensitive"),
+])
+@pytest.mark.parametrize("encoding,compress", [("gzip", gzip.compress),
+                                                ("br", brotli.compress)])
+async def test_encoded_response_is_inspected_before_raw_storage(tmp_path, html,
+                                                                expected_state, encoding, compress):
+    compressed = compress(html)
+
+    class Bytes(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield compressed
+
+        async def aclose(self):
+            pass
+
+    def handler(request):
+        return httpx.Response(200, headers={"content-type": "text/html",
+                                            "content-encoding": encoding}, stream=Bytes())
+
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(handler)) as client:
+        response = await client.get("https://example.com/")
+    assert response.text == html.decode()
+    assert store.responses[0]["body_state"] == expected_state
+    assert store.responses[0]["raw_sha256"] == hashlib.sha256(compressed).hexdigest()
+    assert store.responses[0]["inspection_complete"] is True
+    store.finalize()
+    warc = (store.root / "responses.warc").read_bytes()
+    assert (compressed in warc) == (expected_state == "stored")
+
+
+@pytest.mark.asyncio
+async def test_invalid_encoded_body_is_explicitly_omitted(tmp_path):
+    class Bytes(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"not gzip"
+
+        async def aclose(self):
+            pass
+
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(lambda request: httpx.Response(
+                              200, headers={"content-encoding": "gzip"}, stream=Bytes()))) as client:
+        result = await client.get("https://example.com/")
+    assert result.error
+    assert store.responses[0]["body_state"] == "omitted-uninspected"
+    assert store.responses[0]["stored_size"] == 0
 
 
 def test_diff_ignores_bundle_location_but_compares_content_hash():

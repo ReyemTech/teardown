@@ -9,7 +9,6 @@ recon only.
 from __future__ import annotations
 
 import asyncio
-import gzip
 import hashlib
 import ssl
 import time
@@ -32,6 +31,40 @@ DEFAULT_RETRIES = 1
 DEFAULT_CONCURRENCY = 10
 DEFAULT_RATE_PER_SEC = 8.0
 DEFAULT_MAX_RESPONSE_BYTES = 8_000_000
+
+
+def _decode_transfer(raw: bytes, encoding: str, limit: int) -> tuple[bytes, bool]:
+    """Decode at most ``limit`` bytes for inspection and collector text."""
+    encoding = encoding.strip().lower()
+    if not encoding or encoding == "identity":
+        return raw[:limit], len(raw) <= limit
+    try:
+        if encoding in {"gzip", "deflate"}:
+            modes = (16 + zlib.MAX_WBITS,) if encoding == "gzip" else (zlib.MAX_WBITS, -zlib.MAX_WBITS)
+            for mode in modes:
+                try:
+                    decoder = zlib.decompressobj(mode)
+                    decoded = decoder.decompress(raw, limit + 1)
+                    if len(decoded) > limit or decoder.unconsumed_tail:
+                        return decoded[:limit], False
+                    decoded += decoder.flush(limit + 1 - len(decoded))
+                    return decoded[:limit], (len(decoded) <= limit and decoder.eof
+                                             and not decoder.unused_data)
+                except zlib.error:
+                    continue
+            return b"", False
+        if encoding == "br":
+            import brotli
+            decoder = brotli.Decompressor()
+            decoded = bytearray()
+            for offset in range(0, len(raw), 16_384):
+                decoded.extend(decoder.process(raw[offset:offset + 16_384]))
+                if len(decoded) > limit:
+                    return bytes(decoded[:limit]), False
+            return bytes(decoded), bool(decoder.is_finished())
+    except Exception:
+        return b"", False
+    return b"", False
 
 
 @dataclass
@@ -237,10 +270,18 @@ class HttpClient:
                                     if len(chunk) > room:
                                         truncated = True
                                         break
+                            raw = bytes(body)
+                            decoded, decoded_complete = _decode_transfer(
+                                raw, resp.headers.get("content-encoding", ""),
+                                self._max_response_bytes,
+                            )
+                            inspection_complete = not truncated and decoded_complete
                             if self._evidence_sink is not None:
                                 self._evidence_sink.record_http(
                                     str(resp.url), method.upper(), resp.status_code,
-                                    dict(resp.headers), bytes(body), truncated=truncated,
+                                    dict(resp.headers), raw, truncated=truncated,
+                                    inspected_body=decoded if inspection_complete else None,
+                                    inspection_complete=inspection_complete,
                                     request_headers=dict(resp.request.headers),
                                 )
                             if resp.is_redirect and "location" in resp.headers:
@@ -298,30 +339,15 @@ class HttpClient:
                                     for key, value in part:
                                         if key == "commonName":
                                             tls["issuer_common_name"] = value
-                            raw = bytes(body)
-                            encoding = resp.headers.get("content-encoding", "").lower()
-                            try:
-                                if encoding == "gzip":
-                                    decoded = gzip.decompress(raw)
-                                elif encoding == "deflate":
-                                    decoded = zlib.decompress(raw)
-                                elif encoding == "br":
-                                    import brotli
-                                    decoded = brotli.decompress(raw)
-                                else:
-                                    decoded = raw
-                            except Exception:
-                                decoded = raw
-                            if len(decoded) > self._max_response_bytes:
-                                decoded = decoded[:self._max_response_bytes]
-                                truncated = True
                             result = FetchResponse(
                                 url=safe_url(url) or "", final_url=safe_url(str(resp.url)) or "",
                                 status=resp.status_code,
                                 headers=safe_headers({k.lower(): v for k, v in resp.headers.items()}),
                                 text=decoded.decode(resp.encoding or "utf-8", errors="replace"),
                                 error=(f"response body truncated at {self._max_response_bytes} bytes"
-                                       if truncated else None),
+                                       if truncated else
+                                       "response body decoding failed or exceeded limit"
+                                       if not decoded_complete else None),
                                 status_chain=chain + [resp.status_code],
                                 tls=tls,
                             )

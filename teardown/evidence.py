@@ -96,7 +96,9 @@ class EvidenceStore:
 
     def record_http(self, url: str, method: str, status: int, headers: dict[str, str],
                     raw_body: bytes, *, truncated: bool = False,
-                    request_headers: dict[str, str] | None = None) -> None:
+                    request_headers: dict[str, str] | None = None,
+                    inspected_body: bytes | None = None,
+                    inspection_complete: bool | None = None) -> None:
         """Record one fetched redirect or terminal response, without secrets."""
         safe = safe_url(url) or ""
         if len(self.responses) >= min(1000, self.max_bytes // 10_000):
@@ -114,11 +116,16 @@ class EvidenceStore:
         headers_truncated = len(header_items) > 20 or any(len(str(v)) > 200 for _, v in header_items)
         clean_headers = safe_headers({str(k).lower()[:80]: str(v)[:200]
                                       for k, v in header_items[:20]})
-        sensitive = contains_secret(raw_body)
         encoded = bool(clean_headers.get("content-encoding"))
-        state = ("omitted-sensitive" if sensitive else "omitted-encoded" if encoded else
-                 "truncated" if truncated else "stored")
-        body = b"" if sensitive or encoded else raw_body
+        if inspection_complete is None:
+            inspection_complete = not encoded and not truncated
+        if inspected_body is None and not encoded:
+            inspected_body = raw_body
+        sensitive = contains_secret(raw_body) or (inspected_body is not None and contains_secret(inspected_body))
+        state = ("omitted-sensitive" if sensitive else
+                 "omitted-truncated" if truncated else
+                 "omitted-uninspected" if not inspection_complete else "stored")
+        body = raw_body if state == "stored" else b""
         if len(body) + self.used_bytes + self._warc_bytes + 2048 > self.payload_limit:
             body = b""
             state = "omitted-budget"
@@ -126,7 +133,9 @@ class EvidenceStore:
                  "headers": clean_headers, "raw_sha256": _sha(raw_body),
                  "stored_sha256": _sha(body) if body else None,
                  "body_state": state, "raw_size": len(raw_body), "stored_size": len(body),
-                 "headers_truncated": headers_truncated}
+                 "headers_truncated": headers_truncated,
+                 "inspection_complete": inspection_complete,
+                 "content_encoding": clean_headers.get("content-encoding", "identity")}
         entry["raw_complete"] = not truncated
         try:
             from warcio.statusandheaders import StatusAndHeaders

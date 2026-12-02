@@ -22,16 +22,20 @@ The scanner crawls at most five same-host HTML pages per host, at depth 1 by
 default, and fetches at most 30 discovered or standard assets per host. It
 never follows discovered links containing credential query keys, submits
 forms, logs in, or probes API paths inferred from source maps. Network snapshots
-include the observed DNS/routing data and a bounded DNS record query. TLS
-stores the leaf certificate when the HTTP transport exposes it; chain and
-external egress-IP lookup are explicitly marked unavailable. Attribution is
-to observed infrastructure, not a claim about the operator or physical server.
+include observed DNS/routing data and bounded DNS record queries. TLS stores
+the verified chain when exposed by the HTTP transport, or the leaf certificate
+with a clear fallback state. The external egress-IP lookup is opt-in.
+Attribution is to observed infrastructure, not a claim about the operator or
+physical server.
 
 Set `--evidence-max-mb` (default 100, minimum 1) or `--evidence-depth` (0–2) to change
 bounds; `--no-evidence` disables the bundle. `--no-artifacts` also omits source
 map responses from the WARC. The manifest lists each file's SHA-256 and each
-response's raw transfer SHA-256 separately from the stored hash. Bodies that
-match secret patterns or use content encoding are omitted, and budget omissions or truncations are
+response's raw transfer SHA-256 separately from the stored hash. Gzip, deflate,
+and Brotli responses are decoded within the response cap for secret inspection.
+Original encoded transfer bytes are retained only when decoding completes and
+the inspected content is safe. Unrecognized, incomplete, or unsafe encoded
+bodies are omitted; budget omissions and truncations are
 labeled. If necessary, files are dropped from the package and marked omitted
 to keep `bundle.zip` within the configured byte cap. The unpacked report
 directory and optional timestamp sidecar can use additional space. The archive
