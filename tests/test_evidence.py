@@ -108,6 +108,8 @@ def test_browser_request_guard_rejects_credentials():
     assert not browser_request_allowed("https://example.com/#access_token=private", "GET", {}, host)
     assert not browser_request_allowed("https://example.com/", "GET", {"Cookie": "sid=private"}, host)
     assert not browser_request_allowed("https://example.com/", "GET", {"Authorization": "Bearer private"}, host)
+    assert not browser_request_allowed("https://example.com/", "GET", {"X-Auth-Token": "privatecredential"}, host)
+    assert not browser_request_allowed("https://example.com/", "GET", {"X-Session-ID": "privatecredential"}, host)
     assert not browser_request_allowed("https://example.com/", "GET", {}, host,
                                        cookies_present=True)
 

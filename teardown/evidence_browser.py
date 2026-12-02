@@ -8,18 +8,17 @@ from collections.abc import Awaitable, Callable
 
 from .evidence import EvidenceStore, contains_secret
 from .http_client import USER_AGENT
-from .safety import has_sensitive_query
+from .safety import has_sensitive_query, is_sensitive_name
 
 
 def browser_request_allowed(url: str, method: str, headers: dict[str, str],
                             host: str, *, cookies_present: bool = False) -> bool:
     """Fail closed on credential-bearing browser requests."""
     parts = urlsplit(url)
-    sensitive_headers = {"cookie", "authorization", "proxy-authorization", "x-api-key"}
     return (method in {"GET", "HEAD"} and parts.scheme in {"http", "https"}
             and parts.hostname == host and not parts.username and not parts.password
             and not has_sensitive_query(url) and not cookies_present
-            and not any(key.lower() in sensitive_headers for key in headers))
+            and not any(is_sensitive_name(key) for key in headers))
 
 
 async def capture_browser(url: str, store: EvidenceStore, prefix: str,

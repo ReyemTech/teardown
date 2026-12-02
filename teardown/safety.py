@@ -35,6 +35,11 @@ def redact_key(value: str | None) -> str | None:
     return value[:8] + "…"
 
 
+def is_sensitive_name(name: str) -> bool:
+    """Whether a request or response field name suggests credentials."""
+    return bool(_SENSITIVE.search(name))
+
+
 def safe_url(url: str | None) -> str | None:
     """Remove URL credentials and sensitive query values before output."""
     if not url:
