@@ -9,7 +9,11 @@ recon only.
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
+import ssl
 import time
+import zlib
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -42,6 +46,7 @@ class FetchResponse:
     error: str | None = None       # populated on failure
     status_chain: list[int] = field(default_factory=list)
     tls: dict[str, str] = field(default_factory=dict)
+    raw_body_sha256: str | None = None
 
 
 class Fetcher(Protocol):
@@ -88,6 +93,7 @@ class HttpClient:
         transport: httpx.AsyncBaseTransport | None = None,
         cache_dir: str | None = None,
         dns_resolver: Any = None,
+        evidence_sink: Any = None,
     ) -> None:
         self._sem = asyncio.Semaphore(concurrency)
         self._ripe_sem = asyncio.Semaphore(4)
@@ -96,6 +102,7 @@ class HttpClient:
         self._root_domain = root_domain
         self._max_response_bytes = max_response_bytes
         self._dns_resolver = dns_resolver
+        self._evidence_sink = evidence_sink
         if cache_dir:
             from .cache import ResponseCache
             self._cache = ResponseCache(cache_dir)
@@ -118,6 +125,10 @@ class HttpClient:
     async def get(self, url: str, **kwargs) -> FetchResponse:
         return await self.request("GET", url, **kwargs)
 
+    async def browser_budget_wait(self) -> None:
+        """Share the scanner's global request pace with Chromium navigation."""
+        await self._rl.wait()
+
     async def resolve_dns(self, host: str) -> DnsObservation:
         from .network import resolve_dns
         import dns.asyncresolver
@@ -134,6 +145,41 @@ class HttpClient:
                     return await resolver.resolve(name, record_type)
 
         return await resolve_dns(host, LimitedResolver())
+
+    async def resolve_evidence_dns(self, host: str) -> dict[str, list[str]]:
+        """Bounded public DNS snapshot using the same rate and concurrency caps."""
+        import dns.asyncresolver
+        import dns.reversename
+
+        resolver = self._dns_resolver or dns.asyncresolver.Resolver()
+        if self._dns_resolver is None:
+            resolver.timeout = 3.0
+            resolver.lifetime = 5.0
+        records: dict[str, list[str]] = {}
+        queries = [(host, value, value) for value in
+                   ("A", "AAAA", "CNAME", "NS", "MX", "TXT", "SOA", "CAA")]
+        queries.append((f"_dmarc.{host}", "TXT", "DMARC"))
+        for name, kind, label in queries:
+            try:
+                async with self._sem:
+                    await self._rl.wait()
+                    answers = await resolver.resolve(name, kind)
+                records[label] = sorted(str(item)[:1000] for item in answers)[:20]
+            except Exception as exc:
+                records[label] = []
+                if type(exc).__name__ not in {"NoAnswer", "NXDOMAIN"}:
+                    records.setdefault("errors", []).append(f"{label}: {type(exc).__name__}")
+        records["resolver"] = [str(value) for value in getattr(resolver, "nameservers", [])][:8]
+        for address in (records.get("A", []) + records.get("AAAA", []))[:8]:
+            try:
+                reverse = str(dns.reversename.from_address(address))
+                async with self._sem:
+                    await self._rl.wait()
+                    answers = await resolver.resolve(reverse, "PTR")
+                records[f"PTR:{address}"] = [str(item) for item in answers][:4]
+            except Exception:
+                records[f"PTR:{address}"] = []
+        return records
 
     async def request(self, method: str, url: str, **kwargs) -> FetchResponse:
         requested_host = urlsplit(url).hostname
@@ -157,7 +203,7 @@ class HttpClient:
         if not allowed(url, external=external):
             return FetchResponse(url=safe_url(url) or "", final_url=safe_url(url) or "",
                                  status=None, error="out-of-scope request blocked")
-        if method.upper() == "GET" and self._cache is not None:
+        if method.upper() == "GET" and self._cache is not None and self._evidence_sink is None:
             hit = self._cache.get(url)
             if hit is not None:
                 return hit
@@ -173,6 +219,26 @@ class HttpClient:
                             await slots.enter_async_context(self._ripe_sem)
                         await self._rl.wait()
                         async with self._client.stream(method, current, **kwargs) as resp:
+                            body = bytearray()
+                            truncated = False
+                            if resp.is_closed:
+                                # MockTransport can supply an already-consumed response.
+                                content = resp.content
+                                body.extend(content[:self._max_response_bytes])
+                                truncated = len(content) > self._max_response_bytes
+                            else:
+                                async for chunk in resp.aiter_raw():
+                                    room = self._max_response_bytes - len(body)
+                                    body.extend(chunk[:max(room, 0)])
+                                    if len(chunk) > room:
+                                        truncated = True
+                                        break
+                            if self._evidence_sink is not None:
+                                self._evidence_sink.record_http(
+                                    str(resp.url), method.upper(), resp.status_code,
+                                    dict(resp.headers), bytes(body), truncated=truncated,
+                                    request_headers=dict(resp.request.headers),
+                                )
                             if resp.is_redirect and "location" in resp.headers:
                                 chain.append(resp.status_code)
                                 destination = urljoin(current, resp.headers["location"])
@@ -185,7 +251,6 @@ class HttpClient:
                                     method = "GET"
                                     kwargs.pop("json", None)
                                 continue
-                            body = bytearray()
                             tls: dict[str, str] = {}
                             stream = resp.extensions.get("network_stream")
                             ssl_object = stream.get_extra_info("ssl_object") if stream else None
@@ -195,6 +260,10 @@ class HttpClient:
                                 if cipher:
                                     tls["cipher"] = cipher[0]
                                 cert = ssl_object.getpeercert() or {}
+                                cert_der = ssl_object.getpeercert(binary_form=True)
+                                if cert_der:
+                                    tls["leaf_sha256"] = hashlib.sha256(cert_der).hexdigest()
+                                    tls["leaf_pem"] = ssl.DER_cert_to_PEM_cert(cert_der)
                                 if cert.get("notAfter"):
                                     tls["not_after"] = cert["notAfter"]
                                 for part in cert.get("subject", ()):
@@ -205,24 +274,34 @@ class HttpClient:
                                     for key, value in part:
                                         if key == "commonName":
                                             tls["issuer_common_name"] = value
-                            truncated = False
-                            async for chunk in resp.aiter_bytes():
-                                room = self._max_response_bytes - len(body)
-                                body.extend(chunk[:max(room, 0)])
-                                if len(chunk) > room:
-                                    truncated = True
-                                    break
+                            raw = bytes(body)
+                            encoding = resp.headers.get("content-encoding", "").lower()
+                            try:
+                                if encoding == "gzip":
+                                    decoded = gzip.decompress(raw)
+                                elif encoding == "deflate":
+                                    decoded = zlib.decompress(raw)
+                                elif encoding == "br":
+                                    import brotli
+                                    decoded = brotli.decompress(raw)
+                                else:
+                                    decoded = raw
+                            except Exception:
+                                decoded = raw
+                            if len(decoded) > self._max_response_bytes:
+                                decoded = decoded[:self._max_response_bytes]
+                                truncated = True
                             result = FetchResponse(
                                 url=safe_url(url) or "", final_url=safe_url(str(resp.url)) or "",
                                 status=resp.status_code,
                                 headers=safe_headers({k.lower(): v for k, v in resp.headers.items()}),
-                                text=body.decode(resp.encoding or "utf-8", errors="replace"),
+                                text=decoded.decode(resp.encoding or "utf-8", errors="replace"),
                                 error=(f"response body truncated at {self._max_response_bytes} bytes"
                                        if truncated else None),
                                 status_chain=chain + [resp.status_code],
                                 tls=tls,
                             )
-                            if method.upper() == "GET" and self._cache is not None:
+                            if method.upper() == "GET" and self._cache is not None and self._evidence_sink is None:
                                 self._cache.put(url, result)
                             return result
                 return FetchResponse(url=safe_url(url) or "", final_url=safe_url(current) or "",

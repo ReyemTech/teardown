@@ -1,0 +1,60 @@
+"""Bounded public identifiers from saved page text."""
+
+from __future__ import annotations
+
+import re
+from html.parser import HTMLParser
+from urllib.parse import urljoin, urlsplit
+
+from .safety import safe_text, safe_url
+
+
+class _Page(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.skip = 0
+        self.text: list[str] = []
+        self.links: list[str] = []
+        self.assets: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if tag in {"script", "style", "noscript"}:
+            self.skip += 1
+        if tag == "a" and values.get("href"):
+            self.links.append(values["href"] or "")
+        for key in ("src", "href"):
+            value = values.get(key)
+            if value and tag in {"script", "link", "img", "source", "video", "audio"}:
+                self.assets.append(value)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style", "noscript"}:
+            self.skip = max(0, self.skip - 1)
+
+    def handle_data(self, data: str) -> None:
+        if not self.skip and data.strip():
+            self.text.append(data.strip())
+
+
+def extract_page(html: str, url: str) -> dict:
+    parser = _Page()
+    parser.feed(html[:2_000_000])
+    text = " ".join(parser.text)[:100_000]
+    patterns = {
+        "emails": r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
+        "phones": r"(?<!\d)\+?\d[\d ().-]{7,}\d(?!\d)",
+        "analytics_ids": r"\b(?:G-[A-Z0-9]{6,}|GTM-[A-Z0-9]{5,}|UA-\d+-\d+|AW-\d{6,}|fbq\(['\"]init['\"],\s*['\"]\d{5,})\b",
+        "crypto_addresses": r"\b(?:bc1[ac-hj-np-z02-9]{25,62}|0x[a-fA-F0-9]{40})\b",
+    }
+    identifiers = {name: sorted(set(re.findall(pattern, text if name != "analytics_ids" else html,
+                                              flags=re.IGNORECASE)))[:30]
+                   for name, pattern in patterns.items()}
+    social = [safe_url(urljoin(url, link)) for link in parser.links
+              if urlsplit(urljoin(url, link)).hostname in
+              {"linkedin.com", "www.linkedin.com", "facebook.com", "www.facebook.com",
+               "instagram.com", "www.instagram.com", "x.com", "twitter.com"}]
+    identifiers["social_links"] = sorted(set(filter(None, social)))[:30]
+    return {"source_url": safe_url(url), "visible_text": safe_text(text),
+            "identifiers": identifiers, "links": parser.links[:100],
+            "assets": parser.assets[:150]}

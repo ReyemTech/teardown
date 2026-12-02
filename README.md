@@ -32,6 +32,11 @@ uvx tech-teardown example.com --single --json-only > scan.json
 use `python -m pip install tech-teardown` and run `teardown`. The complete
 command reference is in the [CLI guide][cli].
 
+Evidence capture is enabled by default. Install Chromium once with
+`python -m playwright install chromium` (or `uvx --from tech-teardown playwright install chromium`)
+to add rendered DOM, offline MHTML, desktop/mobile screenshots, and PDF. If
+Chromium is unavailable, the scan continues and records a partial-capture error.
+
 ## What Teardown collects
 
 | Area | Public evidence recorded |
@@ -44,6 +49,7 @@ command reference is in the [CLI guide][cli].
 | Network | DNS A/AAAA and CNAME chain, routed prefix, ASN, registered holder, provider evidence, and approximate Geo-IP |
 | Findings | Mechanical security observations with severity, confidence, detail, and evidence URL |
 | Changes | Normalized differences between two saved scans or history runs |
+| Evidence bundle | Sanitized WARC request/response hops, server HTML, linked pages, public assets, browser captures, network snapshot, SHA-256 manifest, and ZIP |
 
 Teardown requests publicly accessible material only. It does not authenticate,
 exploit, evade defenses, or visit every route found in frontend code. DNS
@@ -62,6 +68,8 @@ teardown example.com --active-dns --wordlist words.txt
 teardown example.com -v                       # host progress
 teardown example.com -vv                      # module and probe progress
 teardown example.com --no-history --no-artifacts --no-cache
+teardown example.com --evidence-depth 2 --evidence-max-mb 200
+teardown example.com --no-evidence             # disable archival capture
 ```
 
 The default cap is 100 liveness probes and 25 live hosts torn down. The HTTP
@@ -72,12 +80,13 @@ skips enumeration. Ordinary scans produce two files under
 ```text
 <timestamped-name>-teardown.json    versioned ScanResult for programs and agents
 <timestamped-name>-teardown.md      human-readable evidence and task list
+<run-id>/evidence/bundle.zip        private evidence archive and manifest
 ```
 
 The Markdown report starts with a deterministic summary, then shows host
 evidence, findings, and a bounded source-map appendix. Local first-party
 bundle and map copies are sanitized and size-limited. The JSON contract is
-defined in [`teardown/models.py`][models] (currently schema 1.6). See
+defined in [`teardown/models.py`][models] (currently schema 1.7). See
 [output and storage][output] for the field and privacy guidance.
 
 ## Compare scans over time
@@ -93,6 +102,14 @@ by default, including scans run with `--json-only`. The same data home holds a
 sanitized daily response cache and optional first-party artifacts. Set
 `TEARDOWN_HOME` or `--data-dir` to use another directory, or disable individual
 stores with `--no-history`, `--no-cache`, and `--no-artifacts`.
+`--no-evidence` disables the evidence bundle. Evidence scans bypass the daily
+response cache, and `--json-only` still saves the bundle. The manifest records
+raw transfer hashes separately from stored hashes and labels omitted or
+truncated bodies. A local capture timestamp and hashes prove file consistency;
+they do not independently prove capture time. Browser captures and public page
+text can contain personal data, so protect the private report directory and
+review a bundle before sharing it. The [evidence guide](docs/evidence.md) lists
+capture and replay limits.
 
 ## MCP: run with `uvx`
 

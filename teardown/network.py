@@ -12,10 +12,28 @@ from urllib.parse import quote
 from .http_client import Fetcher
 from .hosting import detect_cname_providers
 from .models import DnsObservation, GeoIpInfo, HostTeardown, NetworkAddress, NetworkInfo
+from .models import to_dict
 
 MAX_ADDRESSES = 8
 MAX_CNAME_HOPS = 8
 RIPESTAT = "https://stat.ripe.net/data"
+
+
+async def evidence_network_snapshot(host: HostTeardown, fetcher: Fetcher) -> dict[str, Any]:
+    """Capture observed network signals with explicit unavailable sources."""
+    records: dict[str, list[str]] = {}
+    resolver = getattr(fetcher, "resolve_evidence_dns", None)
+    if resolver is not None:
+        try:
+            records = await resolver(host.host)
+        except Exception as exc:
+            records = {"errors": [f"DNS snapshot: {type(exc).__name__}"]}
+    return {"host": host.host, "dns_records": records,
+            "observed_network": to_dict(host.network),
+            "tls": host.http.tls,
+            "certificate_chain_state": "leaf-only" if host.http.tls.get("leaf_pem") else "unavailable",
+            "rdap_state": "RIPEstat registration in observed_network when available",
+            "egress_ip_state": "not-collected: third-party lookup disabled"}
 
 
 async def resolve_dns(host: str, resolver: Any) -> DnsObservation:

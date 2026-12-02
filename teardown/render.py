@@ -477,6 +477,17 @@ def render_markdown(result: ScanResult) -> str:
         parts.append("- No critical findings across the estate.")
     parts.append("")
 
+    if result.evidence:
+        parts.append("## Evidence bundle")
+        parts.append("")
+        parts.append(f"- Bundle: `{result.evidence.bundle_path}`")
+        parts.append(f"- Manifest SHA-256: `{result.evidence.manifest_sha256}`")
+        parts.append(f"- Captured responses: {result.evidence.response_count}; "
+                     f"omitted or truncated files: {result.evidence.omitted_count}.")
+        if result.evidence.errors:
+            parts.append("- Partial capture: " + "; ".join(result.evidence.errors[:10]))
+        parts.append("")
+
     parts.append("## To Do")
     parts.append("")
     parts.append(_todo(result))

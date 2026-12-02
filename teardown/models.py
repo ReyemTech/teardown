@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-SCHEMA_VERSION = "1.6"
+SCHEMA_VERSION = "1.7"
 
 
 class Severity(str, Enum):
@@ -236,6 +236,22 @@ class NetworkInfo:
 
 
 @dataclass
+class EvidenceInfo:
+    bundle_path: str = ""
+    manifest_path: str = ""
+    manifest_sha256: str = ""
+    bundle_sha256: str = ""
+    capture_mode: str = "browser"
+    file_count: int = 0
+    response_count: int = 0
+    omitted_count: int = 0
+    errors: list[str] = field(default_factory=list)
+    content_sha256: str | None = None
+    dns_sha256: str | None = None
+    certificate_sha256: str | None = None
+
+
+@dataclass
 class HostTeardown:
     target: str                      # original URL as scanned
     host: str                        # hostname
@@ -252,6 +268,7 @@ class HostTeardown:
     secret_leaks: list[SecretLeak] = field(default_factory=list)
     opsec_findings: list[OpsecFinding] = field(default_factory=list)
     network: NetworkInfo = field(default_factory=NetworkInfo)
+    evidence: EvidenceInfo | None = None
     extensions: dict[str, dict[str, Any]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
 
@@ -279,6 +296,7 @@ class ScanResult:
     enumeration: EnumerationInfo = field(default_factory=EnumerationInfo)
     hosts: list[HostTeardown] = field(default_factory=list)
     aggregate: Aggregate = field(default_factory=Aggregate)
+    evidence: EvidenceInfo | None = None
 
 
 def to_dict(obj: Any) -> Any:

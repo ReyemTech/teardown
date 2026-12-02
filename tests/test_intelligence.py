@@ -275,7 +275,7 @@ async def test_run_scan_reuses_liveness_page_and_serializes_detections(monkeypat
     host = to_dict(result)["hosts"][0]
     assert host["http"]["title"] == "Example"
     assert "Livewire" in {item["name"] for item in host["detections"]}
-    assert result.schema_version == "1.6"
+    assert result.schema_version == "1.7"
     assert "Livewire" in result.aggregate.detections_union
 
 
@@ -330,7 +330,8 @@ def test_mcp_transport_selection(monkeypatch):
                      {"transport": "stdio"}, {"transport": "stdio"},
                      {"transport": "stdio"}]
     assert settings[-2] == {"history_enabled": False, "artifacts_enabled": True,
-                            "data_dir": "/tmp/custom"}
+                            "evidence_enabled": True, "evidence_max_mb": 100,
+                            "evidence_depth": 1, "data_dir": "/tmp/custom"}
     assert settings[-1]["artifacts_enabled"] is False
 
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as _dt
+import hashlib
 import json
 import sys
 from collections.abc import Callable, Sequence
@@ -22,10 +23,13 @@ from uuid import uuid4
 
 from .analyze import analyze_host, build_aggregate
 from .artifacts import ArtifactStore
+from .evidence import EvidenceStore
+from .evidence_capture import capture_host
 from .enumerate import enumerate_subdomains, probe_live
 from .http_client import Fetcher, FetchResponse, HttpClient
 from .history import HistoryStore, data_home, ensure_data_home
-from .models import HostTeardown, ScanResult
+from .models import EvidenceInfo, HostTeardown, ScanResult
+from .network import evidence_network_snapshot
 from .render import write_outputs
 from .safety import registrable_domain, safe_url
 from .scan_modules import ScanContext, ScanModule, default_modules, run_modules
@@ -133,6 +137,10 @@ async def run_scan(
     history: HistoryStore | None = None,
     on_event: ProgressCallback | None = None,
     save_artifacts: bool = True,
+    save_evidence: bool = True,
+    evidence_max_mb: int = 100,
+    evidence_depth: int = 1,
+    evidence_base_dir: str | None = None,
 ) -> ScanResult:
     url, _host, root = _normalize(target)
     result = ScanResult(root_domain=root, scanned_at=_now())
@@ -140,11 +148,19 @@ async def run_scan(
     effective_cache = (str(ensure_data_home(data_dir) / "cache")
                        if cache_dir is None else cache_dir)
     artifact_store = ArtifactStore(data_home(data_dir) / "artifacts") if save_artifacts else None
+    evidence_store = None
+    if save_evidence:
+        base = (Path(evidence_base_dir) if evidence_base_dir else
+                data_home(data_dir) / "reports" / root /
+                f"{result.scanned_at.replace(':', '').replace('-', '')}-{uuid4().hex[:8]}")
+        evidence_store = EvidenceStore(base / "evidence", max_bytes=evidence_max_mb * 1_000_000,
+                                       include_source_maps=save_artifacts)
     scan_id = history.start(root, safe_url(url) or root, result.scanned_at) if history else None
     _emit(on_event, "start", target=root, scan_id=scan_id or "")
     try:
         async with HttpClient(concurrency=concurrency, rate_per_sec=rate_per_sec,
-                              root_domain=root, cache_dir=effective_cache) as client:
+                              root_domain=root, cache_dir=effective_cache,
+                              evidence_sink=evidence_store) as client:
             if single:
                 live = [(url, None)]
                 result.enumeration.sources = ["single-host"]
@@ -185,6 +201,24 @@ async def run_scan(
                         success=success),
                     artifact_store=artifact_store,
                 )
+                if evidence_store and host.reachable:
+                    try:
+                        captured = await capture_host(host_url, client, evidence_store,
+                                                      depth=evidence_depth,
+                                                      initial_response=response)
+                        snapshot = await evidence_network_snapshot(host, client)
+                        snapshot_bytes = json.dumps(snapshot, sort_keys=True).encode()
+                        evidence_store.save_bytes(f"hosts/{host_name}/network.json", snapshot_bytes,
+                                                  source_url=host_url)
+                        pages = captured.get("pages", [])
+                        host.evidence = EvidenceInfo(
+                            content_sha256=pages[0]["content_sha256"] if pages else None,
+                            dns_sha256=hashlib.sha256(json.dumps(snapshot.get("dns_records", {}),
+                                                                 sort_keys=True).encode()).hexdigest(),
+                            certificate_sha256=host.http.tls.get("leaf_sha256"),
+                        )
+                    except Exception as exc:
+                        evidence_store.errors.append(f"Host evidence {host_name}: {type(exc).__name__}")
                 if history and scan_id:
                     history.checkpoint(scan_id, host)
                 completed += 1
@@ -197,6 +231,14 @@ async def run_scan(
             result.hosts = list(await asyncio.gather(*tasks)) if tasks else []
 
         result.aggregate = build_aggregate(result.hosts)
+        if evidence_store:
+            result.evidence = evidence_store.finalize()
+            for host in result.hosts:
+                if host.evidence:
+                    host.evidence.bundle_path = result.evidence.bundle_path
+                    host.evidence.manifest_path = result.evidence.manifest_path
+                    host.evidence.manifest_sha256 = result.evidence.manifest_sha256
+                    host.evidence.bundle_sha256 = result.evidence.bundle_sha256
         if history and scan_id:
             history.finish(scan_id, result)
         _emit(on_event, "finished", hosts=len(result.hosts), scan_id=scan_id or "")
@@ -230,6 +272,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Do not save this scan to SQLite history.")
     p.add_argument("--no-artifacts", action="store_true",
                    help="Do not retain first-party bundles with exposed source maps.")
+    p.add_argument("--no-evidence", action="store_true",
+                   help="Disable the per-run evidence bundle and Chromium capture.")
+    p.add_argument("--evidence-max-mb", type=_positive_int, default=100,
+                   help="Maximum stored evidence bytes per run. Default 100 MB.")
+    p.add_argument("--evidence-depth", type=_nonnegative_int, default=1,
+                   help="Same-host linked-page depth, capped at 2. Default 1.")
     p.add_argument("--wordlist", default=None,
                    help="Path to a newline-delimited subdomain wordlist for --active-dns.")
     p.add_argument("--max-hosts", type=_nonnegative_int, default=25,
@@ -328,6 +376,10 @@ def main(argv: list[str] | None = None) -> int:
             history=history,
             on_event=reporter,
             save_artifacts=not args.no_artifacts,
+            save_evidence=not args.no_evidence,
+            evidence_max_mb=args.evidence_max_mb,
+            evidence_depth=min(args.evidence_depth, 2),
+            evidence_base_dir=args.out_dir,
         ))
 
         paths = None

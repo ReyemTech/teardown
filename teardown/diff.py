@@ -13,6 +13,9 @@ _EXCLUDED = {"scanned_at", "errors", "local_path"}
 
 def _normalized(value: Any) -> Any:
     if isinstance(value, dict):
+        if "manifest_sha256" in value and "capture_mode" in value:
+            return {key: value.get(key) for key in
+                    ("content_sha256", "dns_sha256", "certificate_sha256")}
         return {key: _normalized(item) for key, item in sorted(value.items())
                 if key not in _EXCLUDED and (key not in _VOLATILE_HEADERS)}
     if isinstance(value, list):
