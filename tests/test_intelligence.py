@@ -246,7 +246,7 @@ async def test_http_client_records_redirect_chain():
 
 
 @pytest.mark.asyncio
-async def test_run_scan_reuses_liveness_page_and_serializes_detections(monkeypatch):
+async def test_run_scan_reuses_liveness_page_and_serializes_detections(monkeypatch, tmp_path):
     from teardown.cli import run_scan
     from teardown.models import to_dict
     crt = "https://crt.sh/?q=%25.example.com&output=json"
@@ -270,7 +270,7 @@ async def test_run_scan_reuses_liveness_page_and_serializes_detections(monkeypat
     monkeypatch.setattr("teardown.cli.HttpClient", Client)
     result = await run_scan("example.com", single=False, active_dns=False, wordlist=None,
                             max_hosts=1, max_probes=1, concurrency=2, rate_per_sec=10,
-                            cache_dir="")
+                            cache_dir="", data_dir=str(tmp_path))
     assert fetcher.calls.count(home) == 1
     host = to_dict(result)["hosts"][0]
     assert host["http"]["title"] == "Example"
