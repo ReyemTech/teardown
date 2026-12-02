@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import asyncio
+import time
 import hashlib
 import gzip
 import os
@@ -204,17 +206,13 @@ async def test_browser_redirect_blocks_scope_and_cookies(location, cookie):
     store = EvidenceStore.__new__(EvidenceStore)
     store.errors = []
     guard = BrowserRequestGuard(context, "example.com", store,
-                                fetch_one=route.fetch, pace=_no_wait)
+                                fetch_one=route.fetch)
     await guard.handle(route)
     assert route.aborted
     assert not route.fulfilled
     assert len(route.fetched) == 1
     assert route.fetched[0]["url"] == "https://example.com/"
     assert store.errors
-
-
-async def _no_wait():
-    pass
 
 
 @pytest.mark.asyncio
@@ -226,19 +224,38 @@ async def test_browser_same_host_redirect_checks_each_hop_and_fulfills():
     ], context)
     store = EvidenceStore.__new__(EvidenceStore)
     store.errors = []
-    waits = []
-
-    async def pace():
-        waits.append(1)
-
     guard = BrowserRequestGuard(context, "example.com", store,
-                                fetch_one=route.fetch, pace=pace)
+                                fetch_one=route.fetch)
     await guard.handle(route)
     assert not route.aborted
     assert route.fulfilled["body"] == b"<h1>Public</h1>"
     assert [item["url"] for item in route.fetched] == [
         "https://example.com/", "https://example.com/home"]
-    assert len(waits) == 2
+    assert guard.requests == 2
+
+
+@pytest.mark.asyncio
+async def test_browser_guard_allows_concurrent_bounded_fetches():
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    active = 0
+    peak = 0
+
+    async def fetch_one(method, url, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.05)
+        active -= 1
+        return _BrowserResponse(200, {"content-type": "text/html"}, b"public")
+
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=fetch_one)
+    routes = [_BrowserRoute([], context) for _ in range(5)]
+    await asyncio.gather(*(guard.handle(route) for route in routes))
+    assert peak > 1
+    assert all(route.fulfilled and not route.aborted for route in routes)
+    assert guard.requests == 5
 
 
 @pytest.mark.asyncio
@@ -252,7 +269,7 @@ async def test_browser_resource_limit_aborts_before_fulfill(headers, body):
     store = EvidenceStore.__new__(EvidenceStore)
     store.errors = []
     guard = BrowserRequestGuard(context, "example.com", store,
-                                fetch_one=route.fetch, pace=_no_wait)
+                                fetch_one=route.fetch)
     await guard.handle(route)
     assert route.aborted
     assert route.fulfilled is None
@@ -313,6 +330,26 @@ async def test_browser_fetch_keeps_redirects_manual_and_cookies_isolated():
     assert first.body == b""
     assert second.status == 200
     assert seen == [("/start", None), ("/end", None)]
+
+
+@pytest.mark.asyncio
+async def test_browser_fetch_uses_shared_rate_limit():
+    started = []
+
+    def handler(request):
+        started.append(time.monotonic())
+        return httpx.Response(200, text="public")
+
+    async with HttpClient(root_domain="example.com", retries=0, rate_per_sec=20,
+                          transport=httpx.MockTransport(handler)) as client:
+        await asyncio.gather(*(
+            client.browser_fetch_one("GET", f"https://example.com/{index}",
+                                     expected_host="example.com")
+            for index in range(3)
+        ))
+    assert len(started) == 3
+    assert all(later - earlier >= 0.04
+               for earlier, later in zip(started, started[1:]))
 
 
 @pytest.mark.asyncio

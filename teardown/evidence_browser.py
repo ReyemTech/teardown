@@ -30,13 +30,11 @@ class BrowserRequestGuard:
     """Fetch each browser hop explicitly so no redirect escapes route checks."""
 
     def __init__(self, context, host: str, store: EvidenceStore, *,
-                 fetch_one: Callable[..., Awaitable],
-                 pace: Callable[[], Awaitable[None]] | None = None) -> None:
+                 fetch_one: Callable[..., Awaitable]) -> None:
         self.context = context
         self.host = host
         self.store = store
         self.fetch_one = fetch_one
-        self.pace = pace
         self.requests = 0
         self.lock = asyncio.Lock()
 
@@ -72,11 +70,9 @@ class BrowserRequestGuard:
                     await route.abort()
                     return
                 self.requests += 1
-                if self.pace:
-                    await self.pace()
-                response = await self.fetch_one(
-                    method, current_url, expected_host=self.host,
-                    headers=fetch_headers, max_bytes=_MAX_RESOURCE_BYTES)
+            response = await self.fetch_one(
+                method, current_url, expected_host=self.host,
+                headers=fetch_headers, max_bytes=_MAX_RESOURCE_BYTES)
             if response.status is None:
                 self.store.errors.append("Chromium request blocked: fetch failed")
                 await route.abort()
@@ -104,8 +100,7 @@ class BrowserRequestGuard:
 
 async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                           *, timeout_ms: int = 15000,
-                          fetcher: HttpClient | None = None,
-                          pace: Callable[[], Awaitable[None]] | None = None) -> None:
+                          fetcher: HttpClient | None = None) -> None:
     """Capture one same-host page. Report missing Chromium as partial evidence."""
     try:
         from playwright.async_api import async_playwright
@@ -128,7 +123,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                                                 viewport={"width": 1440, "height": 900})
             page = await context.new_page()
             guard = BrowserRequestGuard(context, host, store,
-                                        fetch_one=client.browser_fetch_one, pace=pace)
+                                        fetch_one=client.browser_fetch_one)
             await page.route("**/*", guard.handle)
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             await page.wait_for_timeout(500)
