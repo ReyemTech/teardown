@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .artifacts import MAX_ARTIFACT_BYTES
 from .models import EvidenceInfo
 from .safety import safe_headers, safe_url
 
@@ -24,6 +25,7 @@ _QUOTED_CREDENTIAL = re.compile(
     rb"(?:[\"'][^\"']+[\"']|[^\s,;<>\"']{4,})"
 )
 _KNOWN_TOKENS = re.compile(rb"\b(?:sk_(?:live|test)_[A-Za-z0-9]{8,}|rk_(?:live|test)_[A-Za-z0-9]{8,}|phc_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b")
+_URI_PASSWORD = re.compile(rb"(?i)(?:\b[a-z][a-z0-9+.-]*:)?//[^\s/@<>\"'`]*:[^\s/@<>\"'`]+@")
 
 
 def _sha(data: bytes) -> str:
@@ -32,7 +34,7 @@ def _sha(data: bytes) -> str:
 
 def contains_secret(data: bytes) -> bool:
     if (_SENSITIVE_BODY.search(data) or _QUOTED_CREDENTIAL.search(data)
-            or _KNOWN_TOKENS.search(data)):
+            or _KNOWN_TOKENS.search(data) or _URI_PASSWORD.search(data)):
         return True
     if len(data) > 8_000_000 or b"\x00" in data[:4096]:
         return False
@@ -79,6 +81,14 @@ class EvidenceStore:
         if path.is_absolute() or ".." in path.parts or not path.parts:
             raise ValueError("unsafe evidence filename")
         original_hash = _sha(data)
+        if len(data) > MAX_ARTIFACT_BYTES and any(
+            urlsplit(candidate).path.lower().endswith(".map")
+            for candidate in (name, source_url or "")
+        ):
+            self.omitted_count += 1
+            self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
+                               "raw_sha256": original_hash, "state": "omitted-artifact-size"})
+            return None
         if sanitize and contains_secret(data):
             self.omitted_count += 1
             self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
@@ -132,7 +142,12 @@ class EvidenceStore:
         if inspected_body is None and not encoded:
             inspected_body = raw_body
         sensitive = contains_secret(raw_body) or (inspected_body is not None and contains_secret(inspected_body))
+        oversized_map = (urlsplit(safe).path.lower().endswith(".map")
+                         and (len(raw_body) > MAX_ARTIFACT_BYTES
+                              or (inspected_body is not None
+                                  and len(inspected_body) > MAX_ARTIFACT_BYTES)))
         state = ("omitted-sensitive" if sensitive else
+                 "omitted-artifact-size" if oversized_map else
                  "omitted-truncated" if truncated else
                  "omitted-uninspected" if not inspection_complete else "stored")
         body = raw_body if state == "stored" else b""

@@ -13,7 +13,8 @@ import pytest
 
 from teardown.evidence import EvidenceStore, contains_secret, timestamp_request
 from teardown.evidence_capture import _allowed, capture_host
-from teardown.evidence_browser import BrowserRequestGuard, browser_request_allowed
+from teardown.evidence_browser import (BrowserRequestGuard, browser_request_allowed,
+                                       resolve_browser_navigation)
 from teardown.evidence_extract import extract_page
 from teardown.diff import diff_results
 from teardown.http_client import HttpClient
@@ -71,6 +72,40 @@ def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
 ])
 def test_quoted_credential_fields_are_sensitive(body):
     assert contains_secret(body)
+
+
+@pytest.mark.parametrize("uri", [
+    b"postgres://reader:correct-horse-battery-staple@db.example.com/app",
+    b"postgres://:correct-horse-battery-staple@db.example.com/app",
+    b"//reader:correct-horse-battery-staple@db.example.com/app",
+])
+def test_uri_userinfo_password_is_omitted_from_evidence(tmp_path, uri):
+    secret = b"correct-horse-battery-staple"
+    body = b'{"database":"' + uri + b'"}'
+    assert contains_secret(body)
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/config.json", "GET", 200,
+                      {"content-type": "application/json"}, body)
+    assert store.save_bytes("assets/config.json", body) is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert secret not in (store.root / "responses.warc").read_bytes()
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(secret not in archive.read(name) for name in archive.namelist())
+
+
+def test_source_map_over_four_megabytes_is_omitted_from_warc_and_asset(tmp_path):
+    body = b'{"mappings":"' + b"A" * 5_000_000 + b'"}'
+    store = EvidenceStore(tmp_path / "evidence", max_bytes=20_000_000)
+    url = "https://example.com/app.js.map"
+    store.record_http(url, "GET", 200, {"content-type": "application/json"}, body)
+    assert store.save_bytes("assets/hashed.txt", body, source_url=url) is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-artifact-size"
+    assert store.files[0]["state"] == "omitted-artifact-size"
+    assert body not in (store.root / "responses.warc").read_bytes()
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(body not in archive.read(name) for name in archive.namelist())
 
 
 def test_store_budget_marks_omissions(tmp_path):
@@ -143,8 +178,16 @@ def test_browser_request_guard_rejects_credentials():
 
 
 class _BrowserRequest:
-    url = "https://example.com/"
     method = "GET"
+
+    def __init__(self, url="https://example.com/", redirected_from=None,
+                 navigation=False):
+        self.url = url
+        self.redirected_from = redirected_from
+        self.navigation = navigation
+
+    def is_navigation_request(self):
+        return self.navigation
 
     async def all_headers(self):
         return {"accept": "text/html"}
@@ -168,9 +211,8 @@ class _BrowserResponse:
 
 
 class _BrowserRoute:
-    request = _BrowserRequest()
-
-    def __init__(self, responses, context):
+    def __init__(self, responses, context, request=None):
+        self.request = request or _BrowserRequest()
         self.responses = responses
         self.context = context
         self.fetched = []
@@ -216,7 +258,7 @@ async def test_browser_redirect_blocks_scope_and_cookies(location, cookie):
 
 
 @pytest.mark.asyncio
-async def test_browser_same_host_redirect_checks_each_hop_and_fulfills():
+async def test_browser_resource_redirect_is_resolved_inside_guard():
     context = _BrowserContext()
     route = _BrowserRoute([
         _BrowserResponse(302, {"location": "/home"}),
@@ -228,10 +270,49 @@ async def test_browser_same_host_redirect_checks_each_hop_and_fulfills():
                                 fetch_one=route.fetch)
     await guard.handle(route)
     assert not route.aborted
+    assert route.fulfilled["status"] == 200
     assert route.fulfilled["body"] == b"<h1>Public</h1>"
     assert [item["url"] for item in route.fetched] == [
         "https://example.com/", "https://example.com/home"]
     assert guard.requests == 2
+
+
+@pytest.mark.asyncio
+async def test_browser_navigation_redirect_does_not_reach_chromium():
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    route = _BrowserRoute([_BrowserResponse(302, {"location": "/next"})], context,
+                          _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=route.fetch)
+    await guard.handle(route)
+    assert route.aborted
+    assert route.fulfilled is None
+    assert store.errors == ["Chromium navigation changed after preflight"]
+
+
+@pytest.mark.asyncio
+async def test_navigation_preflight_resolves_same_host_and_rejects_escape():
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    responses = [
+        _BrowserResponse(302, {"location": "/dir/home"}),
+        _BrowserResponse(200, {"content-type": "text/html"}, b"public"),
+    ]
+    seen = []
+
+    async def fetch_one(method, url, **kwargs):
+        seen.append(url)
+        return responses.pop(0)
+
+    resolved = await resolve_browser_navigation("https://example.com/start", "example.com",
+                                                store, fetch_one)
+    assert resolved == "https://example.com/dir/home"
+    assert seen == ["https://example.com/start", "https://example.com/dir/home"]
+    responses[:] = [_BrowserResponse(302, {"location": "https://elsewhere.test/offhost"})]
+    assert await resolve_browser_navigation("https://example.com/start", "example.com",
+                                            store, fetch_one) is None
+    assert seen[-1] == "https://example.com/start"
 
 
 @pytest.mark.asyncio

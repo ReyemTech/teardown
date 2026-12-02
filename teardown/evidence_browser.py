@@ -50,8 +50,13 @@ class BrowserRequestGuard:
         # must be recalculated for each explicit redirect hop.
         fetch_headers = {key: value for key, value in headers.items()
                          if key.lower() not in {"host", "cookie", "content-length"}}
+        if getattr(request, "redirected_from", None) is not None:
+            self.store.errors.append("Chromium request blocked: browser redirect")
+            await route.abort()
+            return
         current_url = request.url
         method = request.method
+        is_navigation = getattr(request, "is_navigation_request", lambda: False)()
         for hop in range(_MAX_REDIRECTS + 1):
             try:
                 cookies_present = bool(await self.context.cookies(current_url))
@@ -84,18 +89,50 @@ class BrowserRequestGuard:
                 return
             if 300 <= response.status < 400:
                 location = response_headers.get("location")
+                destination = urljoin(current_url, location) if location else ""
                 if (response.status not in _REDIRECT_STATUSES or not location
-                        or response_headers.get("set-cookie") or hop >= _MAX_REDIRECTS):
+                        or response_headers.get("set-cookie") or hop >= _MAX_REDIRECTS
+                        or not browser_request_allowed(destination, method, {}, self.host)):
                     self.store.errors.append("Chromium redirect blocked: unsafe redirect")
                     await route.abort()
                     return
-                current_url = urljoin(current_url, location)
+                if is_navigation:
+                    self.store.errors.append("Chromium navigation changed after preflight")
+                    await route.abort()
+                    return
+                current_url = destination
                 continue
             clean_headers = {key: value for key, value in response.headers.items()
                              if key.lower() not in {"connection", "content-encoding",
                                                     "content-length", "transfer-encoding"}}
             await route.fulfill(status=response.status, headers=clean_headers, body=response.body)
             return
+
+
+async def resolve_browser_navigation(url: str, host: str, store: EvidenceStore,
+                                     fetch_one: Callable[..., Awaitable]) -> str | None:
+    """Resolve the initial navigation before Chromium sees any redirect."""
+    current_url = url
+    for hop in range(_MAX_REDIRECTS + 1):
+        if not browser_request_allowed(current_url, "GET", {}, host):
+            store.errors.append("Chromium navigation blocked: unsafe redirect")
+            return None
+        response = await fetch_one("GET", current_url, expected_host=host,
+                                   headers={}, max_bytes=_MAX_RESOURCE_BYTES)
+        if response.status is None or response.truncated or len(response.body) > _MAX_RESOURCE_BYTES:
+            store.errors.append("Chromium navigation blocked: fetch failed or size cap")
+            return None
+        if 300 <= response.status < 400:
+            headers = {key.lower(): value for key, value in response.headers.items()}
+            location = headers.get("location")
+            if (response.status not in _REDIRECT_STATUSES or not location
+                    or headers.get("set-cookie") or hop >= _MAX_REDIRECTS):
+                store.errors.append("Chromium navigation blocked: unsafe redirect")
+                return None
+            current_url = urljoin(current_url, location)
+            continue
+        return current_url
+    return None
 
 
 async def capture_browser(url: str, store: EvidenceStore, prefix: str,
@@ -116,6 +153,10 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
     try:
         if created_client:
             await client.__aenter__()
+        navigation_url = await resolve_browser_navigation(
+            url, host, store, client.browser_fetch_one)
+        if navigation_url is None:
+            return
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             context = await browser.new_context(user_agent=USER_AGENT,
@@ -125,7 +166,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             guard = BrowserRequestGuard(context, host, store,
                                         fetch_one=client.browser_fetch_one)
             await page.route("**/*", guard.handle)
-            await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            await page.goto(navigation_url, wait_until="domcontentloaded", timeout=timeout_ms)
             await page.wait_for_timeout(500)
             dom = await page.content()
             encoded = dom.encode("utf-8")
@@ -133,22 +174,22 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for sensitive DOM: {host}")
                 await browser.close()
                 return
-            store.save_bytes(f"{prefix}/rendered.html", encoded, source_url=url)
+            store.save_bytes(f"{prefix}/rendered.html", encoded, source_url=navigation_url)
             cdp = await context.new_cdp_session(page)
             mhtml = await cdp.send("Page.captureSnapshot", {"format": "mhtml"})
-            store.save_bytes(f"{prefix}/page.mhtml", mhtml["data"].encode(), source_url=url)
+            store.save_bytes(f"{prefix}/page.mhtml", mhtml["data"].encode(), source_url=navigation_url)
             full_page = await page.evaluate("document.documentElement.scrollHeight < 15000")
             if not full_page:
                 store.errors.append(f"Screenshot height capped for {host}")
             store.save_bytes(f"{prefix}/desktop.png", await page.screenshot(full_page=full_page),
-                             source_url=url, sanitize=False,
+                             source_url=navigation_url, sanitize=False,
                              safety_note="binary visual; DOM pattern screen only; review before sharing")
             store.save_bytes(f"{prefix}/page.pdf", await page.pdf(print_background=True),
-                             source_url=url, sanitize=False,
+                             source_url=navigation_url, sanitize=False,
                              safety_note="binary visual; DOM pattern screen only; review before sharing")
             await page.set_viewport_size({"width": 390, "height": 844})
             store.save_bytes(f"{prefix}/mobile.png", await page.screenshot(full_page=full_page),
-                             source_url=url, sanitize=False,
+                             source_url=navigation_url, sanitize=False,
                              safety_note="binary visual; DOM pattern screen only; review before sharing")
             await browser.close()
     except Exception as exc:  # browser runtime and navigation failures are partial evidence
