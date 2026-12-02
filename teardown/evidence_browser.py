@@ -7,7 +7,7 @@ from urllib.parse import urljoin, urlsplit
 from collections.abc import Awaitable, Callable
 
 from .evidence import EvidenceStore, contains_secret
-from .http_client import USER_AGENT
+from .http_client import HttpClient, USER_AGENT
 from .safety import has_sensitive_query, is_sensitive_name
 
 _MAX_BROWSER_REQUESTS = 60
@@ -30,13 +30,13 @@ class BrowserRequestGuard:
     """Fetch each browser hop explicitly so no redirect escapes route checks."""
 
     def __init__(self, context, host: str, store: EvidenceStore, *,
-                 pace: Callable[[], Awaitable[None]] | None = None,
-                 timeout_ms: int = 15000) -> None:
+                 fetch_one: Callable[..., Awaitable],
+                 pace: Callable[[], Awaitable[None]] | None = None) -> None:
         self.context = context
         self.host = host
         self.store = store
+        self.fetch_one = fetch_one
         self.pace = pace
-        self.timeout_ms = timeout_ms
         self.requests = 0
         self.lock = asyncio.Lock()
 
@@ -55,12 +55,6 @@ class BrowserRequestGuard:
         current_url = request.url
         method = request.method
         for hop in range(_MAX_REDIRECTS + 1):
-            # route.fetch only permits URL overrides within the original
-            # protocol. Abort a scheme change before a second network call.
-            if urlsplit(current_url).scheme != urlsplit(request.url).scheme:
-                self.store.errors.append("Chromium redirect blocked: scheme change")
-                await route.abort()
-                return
             try:
                 cookies_present = bool(await self.context.cookies(current_url))
             except Exception:
@@ -80,51 +74,37 @@ class BrowserRequestGuard:
                 self.requests += 1
                 if self.pace:
                     await self.pace()
-                else:
-                    await asyncio.sleep(0.125)
-            try:
-                response = await route.fetch(url=current_url, method=method,
-                                             headers=fetch_headers, max_redirects=0,
-                                             timeout=self.timeout_ms)
-            except Exception:
+                response = await self.fetch_one(
+                    method, current_url, expected_host=self.host,
+                    headers=fetch_headers, max_bytes=_MAX_RESOURCE_BYTES)
+            if response.status is None:
                 self.store.errors.append("Chromium request blocked: fetch failed")
                 await route.abort()
                 return
             response_headers = {key.lower(): value for key, value in response.headers.items()}
-            try:
-                length = response_headers.get("content-length")
-                if length is not None and int(length) > _MAX_RESOURCE_BYTES:
-                    self.store.errors.append("Chromium resource blocked: size cap")
-                    await route.abort()
-                    return
-                if 300 <= response.status < 400:
-                    location = response_headers.get("location")
-                    if (response.status not in _REDIRECT_STATUSES or not location
-                            or response_headers.get("set-cookie") or hop >= _MAX_REDIRECTS):
-                        self.store.errors.append("Chromium redirect blocked: unsafe redirect")
-                        await route.abort()
-                        return
-                    current_url = urljoin(current_url, location)
-                    continue
-                body = await response.body()
-                if len(body) > _MAX_RESOURCE_BYTES:
-                    self.store.errors.append("Chromium resource blocked: size cap")
-                    await route.abort()
-                    return
-                clean_headers = {key: value for key, value in response.headers.items()
-                                 if key.lower() not in {"content-encoding", "content-length"}}
-                await route.fulfill(response=response, headers=clean_headers, body=body)
-                return
-            except Exception:
-                self.store.errors.append("Chromium resource blocked: body unavailable")
+            if response.truncated or len(response.body) > _MAX_RESOURCE_BYTES:
+                self.store.errors.append("Chromium resource blocked: size cap")
                 await route.abort()
                 return
-            finally:
-                await response.dispose()
+            if 300 <= response.status < 400:
+                location = response_headers.get("location")
+                if (response.status not in _REDIRECT_STATUSES or not location
+                        or response_headers.get("set-cookie") or hop >= _MAX_REDIRECTS):
+                    self.store.errors.append("Chromium redirect blocked: unsafe redirect")
+                    await route.abort()
+                    return
+                current_url = urljoin(current_url, location)
+                continue
+            clean_headers = {key: value for key, value in response.headers.items()
+                             if key.lower() not in {"connection", "content-encoding",
+                                                    "content-length", "transfer-encoding"}}
+            await route.fulfill(status=response.status, headers=clean_headers, body=response.body)
+            return
 
 
 async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                           *, timeout_ms: int = 15000,
+                          fetcher: HttpClient | None = None,
                           pace: Callable[[], Awaitable[None]] | None = None) -> None:
     """Capture one same-host page. Report missing Chromium as partial evidence."""
     try:
@@ -136,15 +116,19 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
     if not host or not browser_request_allowed(url, "GET", {}, host):
         store.errors.append("Chromium navigation blocked: unsafe URL")
         return
+    client = fetcher or HttpClient(root_domain=host, retries=0)
+    created_client = fetcher is None
     try:
+        if created_client:
+            await client.__aenter__()
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             context = await browser.new_context(user_agent=USER_AGENT,
                                                 service_workers="block", accept_downloads=False,
                                                 viewport={"width": 1440, "height": 900})
             page = await context.new_page()
-            guard = BrowserRequestGuard(context, host, store, pace=pace,
-                                        timeout_ms=timeout_ms)
+            guard = BrowserRequestGuard(context, host, store,
+                                        fetch_one=client.browser_fetch_one, pace=pace)
             await page.route("**/*", guard.handle)
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             await page.wait_for_timeout(500)
@@ -174,3 +158,6 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             await browser.close()
     except Exception as exc:  # browser runtime and navigation failures are partial evidence
         store.errors.append(f"Chromium capture failed for {host}: {type(exc).__name__}")
+    finally:
+        if created_client:
+            await client.__aexit__(None, None, None)

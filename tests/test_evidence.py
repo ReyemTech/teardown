@@ -160,13 +160,9 @@ class _BrowserResponse:
     def __init__(self, status, headers=None, body=b""):
         self.status = status
         self.headers = headers or {}
-        self._body = body
-
-    async def body(self):
-        return self._body
-
-    async def dispose(self):
-        pass
+        self.body = body
+        self.truncated = (len(body) > 4_000_000 or
+                          int(self.headers.get("content-length", 0)) > 4_000_000)
 
 
 class _BrowserRoute:
@@ -179,12 +175,12 @@ class _BrowserRoute:
         self.aborted = False
         self.fulfilled = None
 
-    async def fetch(self, **kwargs):
-        self.fetched.append(kwargs)
+    async def fetch(self, method, url, **kwargs):
+        self.fetched.append({"method": method, "url": url, **kwargs})
         response = self.responses.pop(0)
         if "set-cookie" in response.headers:
             from urllib.parse import urljoin
-            self.context.cookie_urls.add(urljoin(kwargs["url"], response.headers["location"]))
+            self.context.cookie_urls.add(urljoin(url, response.headers["location"]))
         return response
 
     async def abort(self):
@@ -207,12 +203,13 @@ async def test_browser_redirect_blocks_scope_and_cookies(location, cookie):
     route = _BrowserRoute([_BrowserResponse(302, headers)], context)
     store = EvidenceStore.__new__(EvidenceStore)
     store.errors = []
-    guard = BrowserRequestGuard(context, "example.com", store, pace=lambda: _no_wait())
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, pace=_no_wait)
     await guard.handle(route)
     assert route.aborted
     assert not route.fulfilled
     assert len(route.fetched) == 1
-    assert route.fetched[0]["max_redirects"] == 0
+    assert route.fetched[0]["url"] == "https://example.com/"
     assert store.errors
 
 
@@ -234,7 +231,8 @@ async def test_browser_same_host_redirect_checks_each_hop_and_fulfills():
     async def pace():
         waits.append(1)
 
-    guard = BrowserRequestGuard(context, "example.com", store, pace=pace)
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, pace=pace)
     await guard.handle(route)
     assert not route.aborted
     assert route.fulfilled["body"] == b"<h1>Public</h1>"
@@ -253,11 +251,68 @@ async def test_browser_resource_limit_aborts_before_fulfill(headers, body):
     route = _BrowserRoute([_BrowserResponse(200, headers, body)], context)
     store = EvidenceStore.__new__(EvidenceStore)
     store.errors = []
-    guard = BrowserRequestGuard(context, "example.com", store, pace=_no_wait)
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, pace=_no_wait)
     await guard.handle(route)
     assert route.aborted
     assert route.fulfilled is None
     assert store.errors == ["Chromium resource blocked: size cap"]
+
+
+@pytest.mark.asyncio
+async def test_browser_fetch_streams_without_content_length_or_buffer_growth():
+    class Oversized(httpx.AsyncByteStream):
+        def __init__(self):
+            self.chunks_read = 0
+
+        async def __aiter__(self):
+            while self.chunks_read < 100:
+                self.chunks_read += 1
+                yield b"x" * 65_536
+
+        async def aclose(self):
+            pass
+
+    stream = Oversized()
+
+    def handler(request):
+        assert request.url.host == "example.com"
+        assert "cookie" not in request.headers
+        return httpx.Response(200, stream=stream)
+
+    async with HttpClient(root_domain="example.com", retries=0,
+                          transport=httpx.MockTransport(handler)) as client:
+        result = await client.browser_fetch_one("GET", "https://example.com/asset",
+                                                expected_host="example.com",
+                                                headers={"accept": "text/plain"},
+                                                max_bytes=100_000)
+    assert result.status == 200
+    assert result.truncated
+    assert result.body == b""
+    assert stream.chunks_read == 2
+
+
+@pytest.mark.asyncio
+async def test_browser_fetch_keeps_redirects_manual_and_cookies_isolated():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, request.headers.get("cookie")))
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"location": "/end",
+                                                "set-cookie": "session=private"})
+        return httpx.Response(200, text="public")
+
+    async with HttpClient(root_domain="example.com", retries=0,
+                          transport=httpx.MockTransport(handler)) as client:
+        first = await client.browser_fetch_one("GET", "https://example.com/start",
+                                               expected_host="example.com")
+        second = await client.browser_fetch_one("GET", "https://example.com/end",
+                                                expected_host="example.com")
+    assert first.status == 302
+    assert first.body == b""
+    assert second.status == 200
+    assert seen == [("/start", None), ("/end", None)]
 
 
 @pytest.mark.asyncio

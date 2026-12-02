@@ -18,9 +18,9 @@ are not guaranteed to be replayable from it alone. Browser requests share the
 scanner's token-bucket pace; the browser enforces its own 60-request cap and
 same-host route guard. Redirects are fetched one hop at a time with a 10-hop
 cap, and every hop is checked and paced. A redirect that sets a cookie or
-changes hosts or schemes is blocked. Browser resources over 4 MB are not
-fulfilled; Playwright may buffer a response before its size can be checked.
-Browser transport concurrency remains Chromium-managed.
+changes hosts is blocked. Browser resources are streamed through the shared
+HTTP client's rate and concurrency limits; bodies over 4 MB are cut off and
+not fulfilled. Each hop uses a fresh cookie-free transport.
 The route aborts requests carrying Cookie or Authorization headers and requests
 whose URL matches cookies set during navigation. Navigation also rejects
 credential-bearing query or fragment parameters.

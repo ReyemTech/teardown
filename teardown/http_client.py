@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from .models import DnsObservation
-from .safety import in_scope, safe_headers, safe_url
+from .safety import has_sensitive_query, in_scope, is_sensitive_name, safe_headers, safe_url
 
 USER_AGENT = (
     "TechTeardown/1.0 (+https://github.com/ReyemTech/teardown; passive architecture recon)"
@@ -71,6 +71,17 @@ class FetchResponse:
     status_chain: list[int] = field(default_factory=list)
     tls: dict[str, str] = field(default_factory=dict)
     raw_body_sha256: str | None = None
+
+
+@dataclass
+class BrowserFetchResponse:
+    """One bounded, redirect-free browser resource response."""
+
+    status: int | None
+    headers: dict[str, str] = field(default_factory=dict)
+    body: bytes = b""
+    truncated: bool = False
+    error: str | None = None
 
 
 class Fetcher(Protocol):
@@ -127,6 +138,8 @@ class HttpClient:
         self._max_response_bytes = max_response_bytes
         self._dns_resolver = dns_resolver
         self._evidence_sink = evidence_sink
+        self._transport = transport
+        self._timeout = timeout
         if cache_dir:
             from .cache import ResponseCache
             self._cache = ResponseCache(cache_dir)
@@ -152,6 +165,69 @@ class HttpClient:
     async def browser_budget_wait(self) -> None:
         """Share the scanner's global request pace with Chromium navigation."""
         await self._rl.wait()
+
+    async def browser_fetch_one(self, method: str, url: str, *, expected_host: str,
+                                headers: dict[str, str] | None = None,
+                                max_bytes: int = 4_000_000) -> BrowserFetchResponse:
+        """Stream one browser hop through the shared rate and concurrency caps.
+
+        A fresh HTTP client per hop prevents response cookies from being sent on
+        later requests. Redirects are returned to the caller for explicit checks.
+        """
+        parts = urlsplit(url)
+        headers = headers or {}
+        if (method not in {"GET", "HEAD"} or parts.scheme not in {"http", "https"}
+                or parts.hostname != expected_host or parts.username or parts.password
+                or has_sensitive_query(url) or any(is_sensitive_name(key) for key in headers)):
+            return BrowserFetchResponse(None, error="unsafe browser request")
+        # Browser-controlled headers can contain arbitrary values. Forward only
+        # content negotiation, while retaining our identifying User-Agent.
+        request_headers = {key: value[:512] for key, value in headers.items()
+                           if key.lower() in {"accept", "accept-language"}}
+        try:
+            async with self._sem:
+                await self._rl.wait()
+                async with httpx.AsyncClient(
+                    follow_redirects=False, timeout=self._timeout,
+                    headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+                    verify=True, transport=self._transport,
+                ) as client:
+                    async with client.stream(method, url, headers=request_headers) as response:
+                        response_headers = dict(response.headers)
+                        if 300 <= response.status_code < 400:
+                            return BrowserFetchResponse(response.status_code, response_headers)
+                        length = response.headers.get("content-length")
+                        if length is not None:
+                            try:
+                                if int(length) > max_bytes or int(length) < 0:
+                                    return BrowserFetchResponse(response.status_code, response_headers,
+                                                                truncated=True)
+                            except ValueError:
+                                return BrowserFetchResponse(response.status_code, response_headers,
+                                                            truncated=True)
+                        body = bytearray()
+                        if response.is_closed:
+                            content = response.content
+                            if len(content) > max_bytes:
+                                return BrowserFetchResponse(response.status_code, response_headers,
+                                                            truncated=True)
+                            body.extend(content)
+                        else:
+                            async for chunk in response.aiter_raw():
+                                remaining = max_bytes - len(body)
+                                body.extend(chunk[:max(remaining, 0)])
+                                if len(chunk) > remaining:
+                                    return BrowserFetchResponse(response.status_code, response_headers,
+                                                                truncated=True)
+                        decoded, complete = _decode_transfer(
+                            bytes(body), response.headers.get("content-encoding", ""), max_bytes)
+                        if not complete:
+                            return BrowserFetchResponse(response.status_code, response_headers,
+                                                        truncated=True)
+                        return BrowserFetchResponse(response.status_code, response_headers,
+                                                    body=decoded)
+        except Exception as exc:
+            return BrowserFetchResponse(None, error=type(exc).__name__)
 
     async def resolve_dns(self, host: str) -> DnsObservation:
         from .network import resolve_dns
