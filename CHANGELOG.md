@@ -2,6 +2,98 @@
 
 <!-- version list -->
 
+## v0.7.0 (2026-12-03)
+
+### Bug Fixes
+
+- Allow bounded browser requests to overlap
+  ([`0ce458d`](https://github.com/ReyemTech/teardown/commit/0ce458d90e9eb267f23af960a289bee71a429169))
+
+- Block browser websockets and encoded evidence secrets
+  ([`189fa7e`](https://github.com/ReyemTech/teardown/commit/189fa7eb630af6a6608b0b951630c773d3c88480))
+
+- Block sensitive browser request headers
+  ([`68dc218`](https://github.com/ReyemTech/teardown/commit/68dc2183909baee4ca2665c772a705f3570a3ecb))
+
+- Block sensitive crawler redirect destinations
+  ([`eabad6b`](https://github.com/ReyemTech/teardown/commit/eabad6beb8724ec49f8b38614899d3fdc0b3f68d))
+
+- Bound and sanitize forensic evidence capture
+  ([`7a0a27e`](https://github.com/ReyemTech/teardown/commit/7a0a27e417ea5849ef987d92e83256c27608e0d7))
+
+- Bound decompression and honor robots rules
+  ([`92ee233`](https://github.com/ReyemTech/teardown/commit/92ee23358b7ca6e383366180dff1df6ce707fcea))
+
+- Bound evidence archives and align report paths
+  ([`413a79f`](https://github.com/ReyemTech/teardown/commit/413a79ff8bf1f13ac54e32222b5f13443045b93a))
+
+- Bound evidence inspection and tolerate malformed links
+  ([`069ca0f`](https://github.com/ReyemTech/teardown/commit/069ca0fc5d58660eee3dfb02fa11f1419a86ce0b))
+
+- Close evidence isolation gaps
+  ([`564ff65`](https://github.com/ReyemTech/teardown/commit/564ff6570813b8dce023c28c1b4f74d59045c711))
+
+- Distinguish evidence inspection limits from secrets
+  ([`96addc9`](https://github.com/ReyemTech/teardown/commit/96addc96061f5df81edb81b33f60294ebc69a658))
+
+- Guard browser redirects and quoted credentials
+  ([`5eead59`](https://github.com/ReyemTech/teardown/commit/5eead59ef74af676b4f3e53ad286a270f399c51d))
+
+- Guard popup requests and evidence redirects
+  ([`2726f8a`](https://github.com/ReyemTech/teardown/commit/2726f8accb67fe67c4b5eaa272e6b103d675f8a7))
+
+- Inspect browser frames before evidence capture
+  ([`f6ee4f7`](https://github.com/ReyemTech/teardown/commit/f6ee4f7e4c0442c75f08b32a3a5c235b745b24a5))
+
+- Inspect compressed bodies before archiving
+  ([`1036811`](https://github.com/ReyemTech/teardown/commit/103681177ae4eb7a0aab845609af92effe2f417f))
+
+- Keep credentialed requests out of evidence
+  ([`44ef4e9`](https://github.com/ReyemTech/teardown/commit/44ef4e9863a08202e6c845aa0b73e80ddff60456))
+
+- Keep evidence capture anonymous and complete
+  ([`8f907d4`](https://github.com/ReyemTech/teardown/commit/8f907d4b0e5283830efb20d78e81eb392b31da3d))
+
+- Omit populated credential inputs from evidence
+  ([`6c77726`](https://github.com/ReyemTech/teardown/commit/6c777260863c566e490de7ba28806d6062730536))
+
+- Screen autocomplete and shadow-root credential inputs
+  ([`b2127c2`](https://github.com/ReyemTech/teardown/commit/b2127c23d1a5bfc06fead67ee7f976feb5dd6580))
+
+- Screen browser frames before saving visual evidence
+  ([`8f8c428`](https://github.com/ReyemTech/teardown/commit/8f8c4283d64aa142e09bb6c287d049e8c2233a3e))
+
+- Screen decoded HTML entities before evidence retention
+  ([`7115f5c`](https://github.com/ReyemTech/teardown/commit/7115f5c51a6a5c7204a12b6805183d2e3f5b0316))
+
+- Screen decoded source maps and honor safe page bases
+  ([`68eb0ec`](https://github.com/ReyemTech/teardown/commit/68eb0ec3020d8e2173a5fe232e6b594fb5d50696))
+
+- Screen shadow DOM and SVG browser evidence
+  ([`b699be2`](https://github.com/ReyemTech/teardown/commit/b699be2cde2fdaa977c23e8fd0c3ea5ca4a22249))
+
+- Stream browser evidence within byte limits
+  ([`489ce7d`](https://github.com/ReyemTech/teardown/commit/489ce7d9b9c54aff98b141b1ab9c947b9d6cc512))
+
+### Documentation
+
+- Restore README images for private repository
+  ([`4120cf3`](https://github.com/ReyemTech/teardown/commit/4120cf31eeab5fad4ee5f61fac6b474b1710f1a1))
+
+### Features
+
+- Preserve bounded evidence bundles for scans
+  ([`443bd18`](https://github.com/ReyemTech/teardown/commit/443bd18c480b0521960f2a84f4c78f9e03407533))
+
+### Testing
+
+- Isolate scan evidence under temporary data home
+  ([`91c92be`](https://github.com/ReyemTech/teardown/commit/91c92bef628482d9826660fadebd4102780af42c))
+
+- Make WARC budget payload deterministic
+  ([`6d700e0`](https://github.com/ReyemTech/teardown/commit/6d700e0e2a808009bdfcc94a9baac077eb1b5434))
+
+
 ## v0.6.1 (2026-11-18)
 
 ### Bug Fixes
