@@ -13,6 +13,7 @@ from .safety import has_sensitive_query, is_sensitive_name
 _MAX_BROWSER_REQUESTS = 60
 _MAX_REDIRECTS = 10
 _MAX_RESOURCE_BYTES = 4_000_000
+_MAX_BROWSER_ARTIFACT_BYTES = 16_000_000
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
 
@@ -180,30 +181,51 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for incomplete capture: {host}")
                 await browser.close()
                 return
+            artifacts: list[tuple[str, bytes, bool, str | None]] = []
+            staged_bytes = 0
+
+            def stage(name: str, data: bytes, *, sanitize: bool = True,
+                      safety_note: str | None = None) -> None:
+                nonlocal staged_bytes
+                staged_bytes += len(data)
+                if (len(data) > _MAX_BROWSER_ARTIFACT_BYTES
+                        or staged_bytes > store.max_bytes):
+                    raise OverflowError("browser artifact budget exceeded")
+                artifacts.append((name, data, sanitize, safety_note))
+
             dom = await page.content()
             encoded = dom.encode("utf-8")
             if contains_secret(encoded):
                 store.errors.append(f"Browser artifacts omitted for sensitive DOM: {host}")
                 await browser.close()
                 return
-            store.save_bytes(f"{prefix}/rendered.html", encoded, source_url=navigation_url)
-            cdp = await context.new_cdp_session(page)
-            mhtml = await cdp.send("Page.captureSnapshot", {"format": "mhtml"})
-            store.save_bytes(f"{prefix}/page.mhtml", mhtml["data"].encode(), source_url=navigation_url)
-            full_page = await page.evaluate("document.documentElement.scrollHeight < 15000")
-            if not full_page:
-                store.errors.append(f"Screenshot height capped for {host}")
-            store.save_bytes(f"{prefix}/desktop.png", await page.screenshot(full_page=full_page),
-                             source_url=navigation_url, sanitize=False,
-                             safety_note="binary visual; DOM pattern screen only; review before sharing")
-            store.save_bytes(f"{prefix}/page.pdf", await page.pdf(print_background=True),
-                             source_url=navigation_url, sanitize=False,
-                             safety_note="binary visual; DOM pattern screen only; review before sharing")
-            await page.set_viewport_size({"width": 390, "height": 844})
-            store.save_bytes(f"{prefix}/mobile.png", await page.screenshot(full_page=full_page),
-                             source_url=navigation_url, sanitize=False,
-                             safety_note="binary visual; DOM pattern screen only; review before sharing")
+            try:
+                stage(f"{prefix}/rendered.html", encoded)
+                cdp = await context.new_cdp_session(page)
+                mhtml = await cdp.send("Page.captureSnapshot", {"format": "mhtml"})
+                stage(f"{prefix}/page.mhtml", mhtml["data"].encode())
+                full_page = await page.evaluate("document.documentElement.scrollHeight < 15000")
+                if not full_page:
+                    store.errors.append(f"Screenshot height capped for {host}")
+                visual_note = "binary visual; DOM pattern screen only; review before sharing"
+                stage(f"{prefix}/desktop.png", await page.screenshot(full_page=full_page),
+                      sanitize=False, safety_note=visual_note)
+                stage(f"{prefix}/page.pdf", await page.pdf(print_background=True),
+                      sanitize=False, safety_note=visual_note)
+                await page.set_viewport_size({"width": 390, "height": 844})
+                stage(f"{prefix}/mobile.png", await page.screenshot(full_page=full_page),
+                      sanitize=False, safety_note=visual_note)
+            except OverflowError:
+                store.errors.append(f"Browser artifacts omitted for size cap: {host}")
+                await browser.close()
+                return
             await browser.close()
+            if guard.incomplete:
+                store.errors.append(f"Browser artifacts omitted for incomplete capture: {host}")
+                return
+            for name, data, sanitize, safety_note in artifacts:
+                store.save_bytes(name, data, source_url=navigation_url,
+                                 sanitize=sanitize, safety_note=safety_note)
     except Exception as exc:  # browser runtime and navigation failures are partial evidence
         store.errors.append(f"Chromium capture failed for {host}: {type(exc).__name__}")
     finally:

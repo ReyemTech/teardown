@@ -114,6 +114,19 @@ class _RateLimiter:
             await asyncio.sleep(wait_for)
 
 
+class _BorrowedAsyncTransport(httpx.AsyncBaseTransport):
+    """Let an isolated client use a transport owned by the shared client."""
+
+    def __init__(self, transport: httpx.AsyncBaseTransport) -> None:
+        self._transport = transport
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._transport.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        pass
+
+
 class HttpClient:
     """Real Fetcher implementation. Use as an async context manager."""
 
@@ -191,7 +204,8 @@ class HttpClient:
                 async with httpx.AsyncClient(
                     follow_redirects=False, timeout=self._timeout,
                     headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
-                    verify=True, transport=self._transport,
+                    verify=True, transport=(_BorrowedAsyncTransport(self._transport)
+                                            if self._transport is not None else None),
                 ) as client:
                     async with client.stream(method, url, headers=request_headers) as response:
                         response_headers = dict(response.headers)
@@ -287,6 +301,15 @@ class HttpClient:
         requested_cookie_free = bool(kwargs.pop("cookie_free", False))
         cookie_free = self._evidence_sink is not None or requested_cookie_free
         requested_host = urlsplit(url).hostname
+        if cookie_free:
+            headers = kwargs.get("headers") or {}
+            try:
+                sensitive_headers = any(is_sensitive_name(str(key)) for key in headers)
+            except TypeError:
+                sensitive_headers = True
+            if sensitive_headers or kwargs.get("cookies") or kwargs.get("auth") is not None:
+                return FetchResponse(url=safe_url(url) or "", final_url=safe_url(url) or "",
+                                     status=None, error="credential-bearing request blocked")
 
         def allowed(candidate: str, *, external: bool = False) -> bool:
             parts = urlsplit(candidate)
@@ -335,7 +358,8 @@ class HttpClient:
                             client = await slots.enter_async_context(httpx.AsyncClient(
                                 follow_redirects=False, timeout=self._timeout,
                                 headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate"},
-                                verify=True, transport=self._transport,
+                                verify=True, transport=(_BorrowedAsyncTransport(self._transport)
+                                                        if self._transport is not None else None),
                             ))
                         async with client.stream(method, current, **kwargs) as resp:
                             body = bytearray()

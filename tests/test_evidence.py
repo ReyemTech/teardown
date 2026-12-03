@@ -380,9 +380,9 @@ async def test_browser_guard_allows_concurrent_bounded_fetches():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("redirect_subresource", [False, True])
+@pytest.mark.parametrize("redirect_timing", [None, "navigation", "screenshot"])
 async def test_browser_context_guards_popup_first_request_before_navigation(
-        tmp_path, monkeypatch, redirect_subresource):
+        tmp_path, monkeypatch, redirect_timing):
     store = EvidenceStore(tmp_path / "evidence")
     fetched = []
 
@@ -406,7 +406,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             if self.context.handler is not None:
                 await self.context.handler(popup_route)
             self.context.popup_route = popup_route
-            if redirect_subresource:
+            if redirect_timing == "navigation":
                 style_request = _BrowserRequest("https://example.com/css/site.css")
                 style_route = _BrowserRoute([], self.context, style_request)
                 await self.context.handler(style_route)
@@ -422,6 +422,11 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             return True
 
         async def screenshot(self, **kwargs):
+            if redirect_timing == "screenshot" and not getattr(self.context, "style_route", None):
+                style_request = _BrowserRequest("https://example.com/css/site.css")
+                style_route = _BrowserRoute([], self.context, style_request)
+                await self.context.handler(style_route)
+                self.context.style_route = style_route
             return b"image"
 
         async def pdf(self, **kwargs):
@@ -467,7 +472,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
     await capture_browser("https://example.com/", store, "browser", fetcher=Client())
     assert context.popup_route is not None
     assert context.popup_route.aborted
-    if redirect_subresource:
+    if redirect_timing is not None:
         assert context.style_route.aborted
         assert fetched == ["https://example.com/", "https://example.com/css/site.css"]
         assert not list((store.root / "browser").glob("*"))
@@ -868,6 +873,63 @@ async def test_evidence_http_requests_do_not_reuse_response_cookies(tmp_path, wi
         await client.get("https://example.com/first")
         await client.get("https://example.com/second", cookie_free=False)
     assert seen == [None, None if with_evidence else "session=private"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_kwargs", [
+    {"headers": {"Cookie": "session=private"}},
+    {"headers": {"Authorization": "Bearer abcdefghijklmnop"}},
+    {"headers": {"X-API-Key": "private"}},
+    {"cookies": {"session": "private"}},
+    {"auth": ("user", "private")},
+])
+async def test_evidence_http_rejects_explicit_credentials_before_network(
+        tmp_path, request_kwargs):
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, text="unexpected")
+
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(handler)) as client:
+        response = await client.get("https://example.com/", **request_kwargs)
+    assert response.status is None
+    assert response.error == "credential-bearing request blocked"
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_evidence_isolated_clients_do_not_close_shared_transport(tmp_path):
+    class ClosingTransport(httpx.AsyncBaseTransport):
+        def __init__(self):
+            self.closed = False
+            self.close_calls = 0
+            self.paths = []
+
+        async def handle_async_request(self, request):
+            if self.closed:
+                raise RuntimeError("transport already closed")
+            self.paths.append(request.url.path)
+            return httpx.Response(200, text="public")
+
+        async def aclose(self):
+            self.closed = True
+            self.close_calls += 1
+
+    transport = ClosingTransport()
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=transport) as client:
+        first = await client.get("https://example.com/first")
+        second = await client.get("https://example.com/second")
+        browser = await client.browser_fetch_one("GET", "https://example.com/third",
+                                                 expected_host="example.com")
+        assert not transport.closed
+    assert [first.status, second.status, browser.status] == [200, 200, 200]
+    assert transport.paths == ["/first", "/second", "/third"]
+    assert transport.close_calls == 1
 
 
 @pytest.mark.asyncio
