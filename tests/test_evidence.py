@@ -878,6 +878,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
     fetched = []
     public_html = ('<script nonce="public-nonce-123456" '
                    'data-csrf="public-csrf-123456">void 0</script>')
+    sanitized_public_html = '<script data-teardown-public="omitted">void 0</script>'
 
     class Client:
         async def browser_fetch_one(self, method, url, **kwargs):
@@ -896,7 +897,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
                         and (rendered_password == "iframe_shadow_text"
                              or (rendered_password == "iframe_shadow_late" and page.late))):
                     return '<p>Public</p><pre>password: correct-horse-battery-staple</pre>'
-                return public_html if visual_only else "<p>Public</p>"
+                return sanitized_public_html if visual_only else "<p>Public</p>"
             return (rendered_password == "iframe" and "querySelectorAll('*')" in expression
                     and "node.autocomplete" in expression and "shadowRoot" in expression)
 
@@ -946,7 +947,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             if "document.documentElement.outerHTML" in expression:
                 if visual_only and "shadowRoot.innerHTML" not in expression:
                     return "<h1>Public</h1>"
-                return public_html if visual_only else "<h1>Public</h1>"
+                return sanitized_public_html if visual_only else "<h1>Public</h1>"
             if "querySelectorAll('*')" in expression:
                 return (rendered_password is True
                         or (rendered_password == "mobile" and self.mobile)
@@ -1115,7 +1116,9 @@ async def test_blocked_sensitive_main_navigation_is_reported_as_withheld(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monkeypatch):
+@pytest.mark.parametrize("unsanitized_rendered_markup", [None, "frame", "top"])
+async def test_visual_only_static_capture_disables_canvas_script(
+        tmp_path, monkeypatch, unsanitized_rendered_markup):
     html = ('<style>script {display:block}'
             'script::before {content:attr(nonce)}'
             'script::after {content:attr(data-csrf)}'
@@ -1125,6 +1128,11 @@ async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monke
             'data-csrf="public-csrf-123456">'
             'const painted=atob("cHJpdmF0ZS12YWx1ZQ==");ctx.fillText(painted,10,10)'
             '</script>')
+    embedded_html = ('<style>script::after {content:attr(data-csrf)}</style>'
+                     '<script data-csrf="private-csrf-123456">void 0</script>')
+    if unsanitized_rendered_markup == "frame":
+        html += ('<iframe src="data:text/html;base64,'
+                 + base64.b64encode(embedded_html.encode()).decode() + '"></iframe>')
     assert contains_secret(html.encode(), content_type="text/html")
     assert not contains_visual_secret(html.encode(), content_type="text/html")
     store = EvidenceStore(tmp_path / "evidence")
@@ -1136,7 +1144,7 @@ async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monke
     class Page:
         def __init__(self, context):
             self.context = context
-            self.frames = [self]
+            self.frames = [self, Frame()] if unsanitized_rendered_markup == "frame" else [self]
 
         async def goto(self, url, **kwargs):
             route = _BrowserRoute([], self.context, _BrowserRequest(url, navigation=True))
@@ -1151,19 +1159,33 @@ async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monke
 
         async def evaluate(self, expression):
             if "document.documentElement.outerHTML" in expression:
+                if unsanitized_rendered_markup == "top":
+                    return self.rendered_html + embedded_html
                 return self.rendered_html
             if "querySelectorAll('*')" in expression:
                 return False
             return True
 
         async def screenshot(self, **kwargs):
-            return ("static screenshot: " + self.rendered_html).encode()
+            markup = self.rendered_html
+            if unsanitized_rendered_markup:
+                markup += embedded_html
+            return ("static screenshot: " + markup).encode()
 
         async def pdf(self, **kwargs):
-            return ("static pdf: " + self.rendered_html).encode()
+            markup = self.rendered_html
+            if unsanitized_rendered_markup:
+                markup += embedded_html
+            return ("static pdf: " + markup).encode()
 
         async def set_viewport_size(self, size):
             pass
+
+    class Frame:
+        async def evaluate(self, expression):
+            if "document.documentElement.outerHTML" in expression:
+                return embedded_html
+            return False
 
     class Context(_BrowserContext):
         def __init__(self, java_script_enabled):
@@ -1205,6 +1227,10 @@ async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monke
     assert len(contexts) == 1
     assert contexts[0].java_script_enabled is False
     assert contexts[0].canvas_script_executions == 0
+    if unsanitized_rendered_markup:
+        assert f"Browser artifacts omitted for sensitive frame: example.com" in store.errors
+        assert not list((store.root / "browser").glob("*"))
+        return
     for name in ("desktop.png", "mobile.png", "page.pdf"):
         visual = (store.root / "browser" / name).read_bytes()
         assert b"content:attr(nonce)" in visual

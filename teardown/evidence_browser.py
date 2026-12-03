@@ -78,7 +78,7 @@ async def _has_populated_browser_input(page) -> bool:
     return False
 
 
-async def _unsafe_browser_frames(page, *, visual_only: bool = False) -> bool:
+async def _unsafe_browser_frames(page) -> bool:
     """Inspect bounded rendered markup in every frame, including ordinary text."""
     try:
         frames = list(page.frames)
@@ -89,19 +89,19 @@ async def _unsafe_browser_frames(page, *, visual_only: bool = False) -> bool:
             if not isinstance(html, str):
                 return True
             encoded = html.encode("utf-8")
-            sensitive = (contains_visual_secret(encoded, content_type="text/html") if visual_only
-                         else contains_secret(encoded, text_hint=True))
-            if len(encoded) > _MAX_FRAME_HTML_BYTES or sensitive:
+            # HTTP HTML was already masked before fulfillment. Rendered markup
+            # can also come from data: frames or DOM insertions that bypass it.
+            if len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True):
                 return True
     except Exception:
         return True
     return False
 
 
-async def _browser_screen_reason(page, *, visual_only: bool = False) -> str | None:
+async def _browser_screen_reason(page) -> str | None:
     if await _has_populated_browser_input(page):
         return "populated credential input"
-    if await _unsafe_browser_frames(page, visual_only=visual_only):
+    if await _unsafe_browser_frames(page):
         return "sensitive frame"
     return None
 
@@ -319,7 +319,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for {reason}: {host}")
                 await browser.close()
                 return
-            screen_reason = await _browser_screen_reason(page, visual_only=visual_only)
+            screen_reason = await _browser_screen_reason(page)
             if screen_reason:
                 store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                 await browser.close()
@@ -342,9 +342,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 await browser.close()
                 return
             encoded = dom.encode("utf-8")
-            sensitive = (contains_visual_secret(encoded, content_type="text/html") if visual_only
-                         else contains_secret(encoded, text_hint=True))
-            if len(encoded) > _MAX_FRAME_HTML_BYTES or sensitive:
+            if len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True):
                 store.errors.append(f"Browser artifacts omitted for sensitive DOM: {host}")
                 await browser.close()
                 return
@@ -363,7 +361,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 stage(f"{prefix}/page.pdf", await page.pdf(print_background=True),
                       sanitize=False, safety_note=visual_note)
                 await page.set_viewport_size({"width": 390, "height": 844})
-                screen_reason = await _browser_screen_reason(page, visual_only=visual_only)
+                screen_reason = await _browser_screen_reason(page)
                 if screen_reason:
                     store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                     await browser.close()
@@ -374,7 +372,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for size cap: {host}")
                 await browser.close()
                 return
-            screen_reason = await _browser_screen_reason(page, visual_only=visual_only)
+            screen_reason = await _browser_screen_reason(page)
             if screen_reason:
                 store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                 await browser.close()
