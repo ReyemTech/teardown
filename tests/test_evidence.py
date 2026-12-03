@@ -6,6 +6,8 @@ import time
 import hashlib
 import gzip
 import os
+import sys
+from types import SimpleNamespace
 import zipfile
 
 import httpx
@@ -14,7 +16,7 @@ import pytest
 from teardown.evidence import EvidenceStore, contains_secret, timestamp_request
 from teardown.evidence_capture import _allowed, capture_host
 from teardown.evidence_browser import (BrowserRequestGuard, browser_request_allowed,
-                                       resolve_browser_navigation)
+                                       capture_browser, resolve_browser_navigation)
 from teardown.evidence_extract import extract_page
 from teardown.diff import diff_results
 from teardown.http_client import HttpClient
@@ -104,6 +106,22 @@ def test_source_map_over_four_megabytes_is_omitted_from_warc_and_asset(tmp_path)
     assert store.responses[0]["body_state"] == "omitted-artifact-size"
     assert store.files[0]["state"] == "omitted-artifact-size"
     assert body not in (store.root / "responses.warc").read_bytes()
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(body not in archive.read(name) for name in archive.namelist())
+
+
+def test_no_artifacts_omits_source_map_even_under_hashed_asset_name(tmp_path):
+    body = b'{"version":3,"sources":["private-source.ts"],"mappings":"AAAA"}'
+    url = "https://example.com/app.js.MAP?version=1"
+    store = EvidenceStore(tmp_path / "evidence", include_source_maps=False)
+    store.record_http(url, "GET", 200, {"content-type": "application/json"}, body)
+    assert store.save_bytes("hosts/example.com/assets/hashed.txt", body,
+                            source_url=url) is None
+    assert store.save_bytes("hosts/example.com/assets/another.map", body) is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-no-artifacts"
+    assert [item["state"] for item in store.files[:2]] == ["omitted-no-artifacts"] * 2
+    assert not (store.root / "hosts/example.com/assets/hashed.txt").exists()
     with zipfile.ZipFile(store.root / "bundle.zip") as archive:
         assert all(body not in archive.read(name) for name in archive.namelist())
 
@@ -337,6 +355,88 @@ async def test_browser_guard_allows_concurrent_bounded_fetches():
     assert peak > 1
     assert all(route.fulfilled and not route.aborted for route in routes)
     assert guard.requests == 5
+
+
+@pytest.mark.asyncio
+async def test_browser_context_guards_popup_first_request_before_navigation(tmp_path, monkeypatch):
+    store = EvidenceStore(tmp_path / "evidence")
+    fetched = []
+
+    class Client:
+        async def browser_fetch_one(self, method, url, **kwargs):
+            fetched.append(url)
+            return _BrowserResponse(200, {"content-type": "text/html"}, b"<h1>Public</h1>")
+
+    class Page:
+        def __init__(self, context):
+            self.context = context
+
+        async def route(self, pattern, handler):
+            pass
+
+        async def goto(self, url, **kwargs):
+            popup_request = _BrowserRequest("https://offhost.test/private", navigation=True)
+            popup_route = _BrowserRoute([], self.context, popup_request)
+            if self.context.handler is not None:
+                await self.context.handler(popup_route)
+            self.context.popup_route = popup_route
+
+        async def wait_for_timeout(self, ms):
+            pass
+
+        async def content(self):
+            return "<h1>Public</h1>"
+
+        async def evaluate(self, expression):
+            return True
+
+        async def screenshot(self, **kwargs):
+            return b"image"
+
+        async def pdf(self, **kwargs):
+            return b"pdf"
+
+        async def set_viewport_size(self, size):
+            pass
+
+    class Context(_BrowserContext):
+        def __init__(self):
+            super().__init__()
+            self.handler = None
+            self.popup_route = None
+
+        async def route(self, pattern, handler):
+            self.handler = handler
+
+        async def new_page(self):
+            return Page(self)
+
+        async def new_cdp_session(self, page):
+            return SimpleNamespace(send=lambda *args: asyncio.sleep(0, result={"data": "mhtml"}))
+
+    context = Context()
+
+    class Browser:
+        async def new_context(self, **kwargs):
+            return context
+
+        async def close(self):
+            pass
+
+    class Playwright:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kwargs:
+                                   asyncio.sleep(0, result=Browser())))
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(sys.modules, "playwright.async_api",
+                        SimpleNamespace(async_playwright=lambda: Playwright()))
+    await capture_browser("https://example.com/", store, "browser", fetcher=Client())
+    assert context.popup_route is not None
+    assert context.popup_route.aborted
+    assert fetched == ["https://example.com/"]
 
 
 @pytest.mark.asyncio
@@ -634,6 +734,116 @@ async def test_linked_page_crawl_honors_robots_disallow(tmp_path):
     assert "https://example.com/about" in fetcher.calls
     assert fetcher.calls[0] == "https://example.com/robots.txt"
     assert json.loads((store.root / "hosts/example.com/crawl.json").read_text())["robots_state"] == "observed"
+
+
+@pytest.mark.asyncio
+async def test_capture_host_uses_redirect_destination_for_relative_references(tmp_path):
+    from teardown.http_client import FetchResponse
+
+    class Fetcher:
+        def __init__(self):
+            self.calls = []
+
+        async def get(self, url, **kwargs):
+            self.calls.append(url)
+            if url.endswith("/robots.txt"):
+                return FetchResponse(url=url, final_url=url, status=404)
+            if url == "https://example.com/start":
+                return FetchResponse(url=url, final_url="https://example.com/dir/home",
+                                     status=200, headers={"content-type": "text/html"},
+                                     text='<a href="child">Child</a><script src="app.js"></script>')
+            return FetchResponse(url=url, final_url=url, status=200,
+                                 headers={"content-type": "text/html"}, text="<h1>Public</h1>")
+
+    fetcher = Fetcher()
+    store = EvidenceStore(tmp_path / "evidence")
+    crawl = await capture_host("https://example.com/start", fetcher, store, browser=False)
+    assert crawl["pages"][0]["url"] == "https://example.com/dir/home"
+    assert "https://example.com/dir/child" in fetcher.calls
+    assert "https://example.com/dir/app.js" in fetcher.calls
+    assert "https://example.com/child" not in fetcher.calls
+    identifiers_path = crawl["pages"][0]["path"].replace("server.html", "identifiers.json")
+    identifiers = json.loads((store.root / identifiers_path).read_text())
+    assert identifiers["source_url"] == "https://example.com/dir/home"
+    assert identifiers["links"] == ["https://example.com/dir/child"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asset_path", ["/app.js.map", "/app.js"])
+async def test_capture_host_no_artifacts_excludes_linked_map_copy(tmp_path, asset_path):
+    from teardown.http_client import FetchResponse
+
+    map_body = '{"version":3,"sources":["private-source.ts"],"mappings":"AAAA"}'
+
+    class Fetcher:
+        async def get(self, url, **kwargs):
+            if url.endswith(("/app.js.map", "/app.js")):
+                return FetchResponse(url=url, final_url="https://example.com/app.js.map", status=200,
+                                     headers={"content-type": "application/json"}, text=map_body)
+            if url.endswith("/robots.txt"):
+                return FetchResponse(url=url, final_url=url, status=404)
+            return FetchResponse(url=url, final_url=url, status=200,
+                                 headers={"content-type": "text/html"},
+                                 text=f'<script src="{asset_path}"></script>')
+
+    store = EvidenceStore(tmp_path / "evidence", include_source_maps=False)
+    await capture_host("https://example.com/", Fetcher(), store, browser=False)
+    store.finalize()
+    assert any(item["state"] == "omitted-no-artifacts" and
+               item["source_url"] == "https://example.com/app.js.map" for item in store.files)
+    assert all(map_body.encode() not in path.read_bytes()
+               for path in (store.root / "hosts/example.com/assets").glob("*.txt"))
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(map_body.encode() not in archive.read(name) for name in archive.namelist())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asset_path", ["/app.js.map", "/app.js"])
+async def test_no_artifacts_omits_source_map_body_after_same_host_redirect(tmp_path, asset_path):
+    map_body = b'{"version":3,"sources":["private.ts"],"mappings":"AAAA"}'
+
+    def handler(request):
+        if request.url.path == "/":
+            return httpx.Response(200, text=f'<script src="{asset_path}"></script>',
+                                  headers={"content-type": "text/html"})
+        if request.url.path == "/app.js":
+            return httpx.Response(302, headers={"location": "/app.js.map"})
+        if request.url.path == "/app.js.map":
+            return httpx.Response(302, headers={"location": "/plain"})
+        if request.url.path == "/plain":
+            return httpx.Response(200, content=map_body,
+                                  headers={"content-type": "application/json"})
+        return httpx.Response(404)
+
+    store = EvidenceStore(tmp_path / "evidence", include_source_maps=False)
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(handler)) as client:
+        await capture_host("https://example.com/", client, store, browser=False)
+    store.finalize()
+    redirect_entries = [entry for entry in store.responses
+                        if entry["url"].endswith(("/app.js.map", "/plain"))]
+    assert [entry["body_state"] for entry in redirect_entries] == ["omitted-no-artifacts"] * 2
+    assert map_body not in (store.root / "responses.warc").read_bytes()
+    assert all(map_body not in path.read_bytes()
+               for path in (store.root / "hosts/example.com/assets").glob("*.txt"))
+
+
+@pytest.mark.asyncio
+async def test_capture_host_rejects_unsafe_redirect_destination(tmp_path):
+    from teardown.http_client import FetchResponse
+
+    class Fetcher:
+        async def get(self, url, **kwargs):
+            if url.endswith("/robots.txt"):
+                return FetchResponse(url=url, final_url=url, status=404)
+            return FetchResponse(url=url, final_url="https://example.com/dir/home?token=private",
+                                 status=200, headers={"content-type": "text/html"},
+                                 text="<h1>Do not retain</h1>")
+
+    store = EvidenceStore(tmp_path / "evidence")
+    crawl = await capture_host("https://example.com/start", Fetcher(), store, browser=False)
+    assert crawl["pages"] == []
+    assert not list((store.root / "hosts/example.com/pages").glob("**/server.html"))
 
 
 @pytest.mark.asyncio

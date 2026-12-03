@@ -58,29 +58,31 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
         seen.add(page_url)
         response = (initial_response if page_url == url and initial_response is not None
                     else await fetcher.get(page_url, same_host_redirects=True))
-        if (response.status != 200 or urlsplit(response.final_url).hostname != host or
+        effective_url = response.final_url
+        if (response.status != 200 or not _allowed(effective_url, host) or
                 "html" not in response.headers.get("content-type", "text/html")):
             continue
-        prefix = f"hosts/{host}/pages/{len(pages):02d}-{hashlib.sha256(page_url.encode()).hexdigest()[:8]}"
+        seen.add(effective_url)
+        prefix = f"hosts/{host}/pages/{len(pages):02d}-{hashlib.sha256(effective_url.encode()).hexdigest()[:8]}"
         html = response.text.encode("utf-8")
         if contains_secret(html):
-            store.errors.append(f"HTML omitted for sensitive content: {safe_url(page_url)}")
+            store.errors.append(f"HTML omitted for sensitive content: {safe_url(effective_url)}")
             continue
-        store.save_bytes(f"{prefix}/server.html", html, source_url=page_url)
-        extracted = extract_page(response.text, page_url)
+        store.save_bytes(f"{prefix}/server.html", html, source_url=effective_url)
+        extracted = extract_page(response.text, effective_url)
         store.save_bytes(f"{prefix}/identifiers.json", json.dumps(extracted, indent=2).encode(),
-                         source_url=page_url)
-        pages.append({"url": safe_url(page_url), "content_sha256": hashlib.sha256(html).hexdigest(),
+                         source_url=effective_url)
+        pages.append({"url": safe_url(effective_url), "content_sha256": hashlib.sha256(html).hexdigest(),
                       "path": f"{prefix}/server.html"})
         if browser:
-            await capture_browser(page_url, store, prefix,
+            await capture_browser(effective_url, store, prefix,
                                   fetcher=fetcher if isinstance(fetcher, HttpClient) else None)
         for raw in extracted["assets"]:
-            candidate = urljoin(page_url, raw)
+            candidate = urljoin(effective_url, raw)
             if _allowed(candidate, host) and permitted(candidate):
                 assets.add(candidate)
         if level < depth:
-            candidates = [urljoin(page_url, link) for link in extracted["links"]]
+            candidates = [urljoin(effective_url, link) for link in extracted["links"]]
             candidates = [candidate for candidate in candidates if _allowed(candidate, host)
                           and permitted(candidate)
                           and candidate not in seen and candidate not in {item[0] for item in queue}]
@@ -96,15 +98,19 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
         if store.used_bytes >= store.max_bytes:
             break
         response = await fetcher.get(asset_url, same_host_redirects=True)
-        if response.status != 200 or urlsplit(response.final_url).hostname != host:
+        if response.status != 200 or not _allowed(response.final_url, host):
+            continue
+        if not store.include_source_maps and response.source_map_chain:
             continue
         # The HTTP client retains raw transfer bytes in WARC. A text copy is
         # useful for inspection; binary assets live in WARC and browser MHTML.
         content_type = response.headers.get("content-type", "")
         if content_type.startswith("text/") or "json" in content_type or "javascript" in content_type:
             filename = hashlib.sha256(asset_url.encode()).hexdigest()[:16]
+            source_url = (asset_url if urlsplit(asset_url).path.lower().endswith(".map")
+                          else response.final_url)
             store.save_bytes(f"hosts/{host}/assets/{filename}.txt",
-                             response.text.encode(), source_url=asset_url)
+                             response.text.encode(), source_url=source_url)
     crawl = {"host": host, "pages": pages, "asset_count": min(len(assets), max_assets),
              "robots_state": robots_state}
     store.save_bytes(f"hosts/{host}/crawl.json", json.dumps(crawl, indent=2).encode())

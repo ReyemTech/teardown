@@ -71,6 +71,7 @@ class FetchResponse:
     status_chain: list[int] = field(default_factory=list)
     tls: dict[str, str] = field(default_factory=dict)
     raw_body_sha256: str | None = None
+    source_map_chain: bool = False   # any request URL in the redirect chain was a source map
 
 
 @dataclass
@@ -318,6 +319,7 @@ class HttpClient:
         for attempt in range(self._retries + 1):
             current = url
             chain: list[int] = []
+            source_map_chain = False
             try:
                 for _ in range(6):
                     async with AsyncExitStack() as slots:
@@ -346,6 +348,8 @@ class HttpClient:
                                 self._max_response_bytes,
                             )
                             inspection_complete = not truncated and decoded_complete
+                            source_map_chain = (source_map_chain or
+                                                urlsplit(str(resp.url)).path.lower().endswith(".map"))
                             if self._evidence_sink is not None:
                                 if urlsplit(str(resp.url)).hostname != requested_host:
                                     self._evidence_sink.record_omission(
@@ -359,6 +363,7 @@ class HttpClient:
                                         inspected_body=decoded if inspection_complete else None,
                                         inspection_complete=inspection_complete,
                                         request_headers=dict(resp.request.headers),
+                                        source_map_chain=source_map_chain,
                                     )
                             if resp.is_redirect and "location" in resp.headers:
                                 chain.append(resp.status_code)
@@ -426,6 +431,7 @@ class HttpClient:
                                        if not decoded_complete else None),
                                 status_chain=chain + [resp.status_code],
                                 tls=tls,
+                                source_map_chain=source_map_chain,
                             )
                             if method.upper() == "GET" and self._cache is not None and self._evidence_sink is None:
                                 self._cache.put(url, result)

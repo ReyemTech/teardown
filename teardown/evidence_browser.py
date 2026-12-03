@@ -162,10 +162,12 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             context = await browser.new_context(user_agent=USER_AGENT,
                                                 service_workers="block", accept_downloads=False,
                                                 viewport={"width": 1440, "height": 900})
-            page = await context.new_page()
             guard = BrowserRequestGuard(context, host, store,
                                         fetch_one=client.browser_fetch_one)
-            await page.route("**/*", guard.handle)
+            # Context routing also covers the first request of a popup. A
+            # page route only attaches after that initial navigation starts.
+            await context.route("**/*", guard.handle)
+            page = await context.new_page()
             await page.goto(navigation_url, wait_until="domcontentloaded", timeout=timeout_ms)
             await page.wait_for_timeout(500)
             dom = await page.content()

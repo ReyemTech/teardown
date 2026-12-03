@@ -32,6 +32,10 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _source_map_path(value: str) -> bool:
+    return urlsplit(value).path.lower().endswith(".map")
+
+
 def contains_secret(data: bytes) -> bool:
     if (_SENSITIVE_BODY.search(data) or _QUOTED_CREDENTIAL.search(data)
             or _KNOWN_TOKENS.search(data) or _URI_PASSWORD.search(data)):
@@ -81,13 +85,13 @@ class EvidenceStore:
         if path.is_absolute() or ".." in path.parts or not path.parts:
             raise ValueError("unsafe evidence filename")
         original_hash = _sha(data)
-        if len(data) > MAX_ARTIFACT_BYTES and any(
-            urlsplit(candidate).path.lower().endswith(".map")
-            for candidate in (name, source_url or "")
-        ):
+        source_map = any(_source_map_path(candidate) for candidate in (name, source_url or ""))
+        if source_map and (not self.include_source_maps or len(data) > MAX_ARTIFACT_BYTES):
+            state = ("omitted-no-artifacts" if not self.include_source_maps
+                     else "omitted-artifact-size")
             self.omitted_count += 1
             self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
-                               "raw_sha256": original_hash, "state": "omitted-artifact-size"})
+                               "raw_sha256": original_hash, "state": state})
             return None
         if sanitize and contains_secret(data):
             self.omitted_count += 1
@@ -115,7 +119,8 @@ class EvidenceStore:
                     raw_body: bytes, *, truncated: bool = False,
                     request_headers: dict[str, str] | None = None,
                     inspected_body: bytes | None = None,
-                    inspection_complete: bool | None = None) -> None:
+                    inspection_complete: bool | None = None,
+                    source_map_chain: bool = False) -> None:
         """Record one fetched redirect or terminal response, without secrets."""
         safe = safe_url(url) or ""
         if len(self.responses) >= min(1000, self.max_bytes // 10_000):
@@ -125,7 +130,7 @@ class EvidenceStore:
         if method.upper() not in {"GET", "HEAD"}:
             self.record_omission(url, method, status, "omitted-non-get-head")
             return
-        if not self.include_source_maps and urlsplit(safe).path.endswith(".map"):
+        if not self.include_source_maps and (source_map_chain or _source_map_path(safe)):
             self.omitted_count += 1
             self.responses.append({"url": safe, "method": method, "status": status,
                                    "raw_sha256": _sha(raw_body),
@@ -142,7 +147,7 @@ class EvidenceStore:
         if inspected_body is None and not encoded:
             inspected_body = raw_body
         sensitive = contains_secret(raw_body) or (inspected_body is not None and contains_secret(inspected_body))
-        oversized_map = (urlsplit(safe).path.lower().endswith(".map")
+        oversized_map = (_source_map_path(safe)
                          and (len(raw_body) > MAX_ARTIFACT_BYTES
                               or (inspected_body is not None
                                   and len(inspected_body) > MAX_ARTIFACT_BYTES)))
