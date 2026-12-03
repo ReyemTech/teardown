@@ -94,6 +94,15 @@ def test_visual_screen_never_masks_credentials_inside_public_attributes(attribut
     (b'const userPassword="correct-horse-battery-staple";document.body.textContent=userPassword', True),
     (b'const operatorApiKey="real-secret-value"', True),
     (b'const userToken="actual-secret-value"', True),
+    (b'const ticket="ST-0123456789abcdefgh";document.body.textContent=ticket', True),
+    (b'const sessionTicket="ST-0123456789abcdefgh"', True),
+    (b'const assertion="signed-assertion-value"', True),
+    (b'const signedAssertion="signed-assertion-value"', True),
+    (b'const samlResponse="signed-saml-response"', True),
+    (b'const code="authorization-code-value"', True),
+    (b'const state="authorization-state-value"', True),
+    (b'const authCode="authorization-code-value"', True),
+    (b'const oauthState="authorization-state-value"', True),
     (b'const key="sk_live_1234567890abcdef"', True),
 ])
 def test_visual_js_screen_allows_minified_code_but_blocks_credentials(body, expected):

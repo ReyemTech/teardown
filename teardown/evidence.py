@@ -63,7 +63,13 @@ _JS_HIGH_RISK_ASSIGNMENT = re.compile(
     rb"[^\s,;<>]{4,}"
 )
 _JS_LITERAL_TOKEN = re.compile(
-    rb"(?i)(?:token|(?:access|refresh|id)[_-]?token|csrf)\s*[:=]\s*"
+    rb"(?i)(?:token|(?:access|refresh|id)[_-]?token|csrf|ticket|assertion|"
+    rb"samlresponse)\s*[:=]\s*"
+    rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|`[^`\r\n]{4,}`)"
+)
+_JS_AUTH_FLOW_LITERAL = re.compile(
+    rb"(?i)(?:(?<![A-Za-z0-9_$])(?:code|state)|"
+    rb"(?:auth|oauth|authorization)[_-]?(?:code|state))\s*[:=]\s*"
     rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|`[^`\r\n]{4,}`)"
 )
 _JS_JWT = re.compile(rb"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
@@ -231,7 +237,8 @@ def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
         if (_QUOTED_CREDENTIAL.search(normalized) or _KNOWN_TOKENS.search(normalized)
                 or _BEARER.search(normalized) or _URI_PASSWORD.search(normalized)
                 or _JS_HIGH_RISK_ASSIGNMENT.search(normalized)
-                or _JS_LITERAL_TOKEN.search(normalized) or _JS_JWT.search(normalized)):
+                or _JS_LITERAL_TOKEN.search(normalized)
+                or _JS_AUTH_FLOW_LITERAL.search(normalized) or _JS_JWT.search(normalized)):
             return True
         from .collectors.html_js import detect_secret_leaks
         return any(leak.type not in {"ga_measurement_id", "stripe_pk"}
