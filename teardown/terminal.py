@@ -92,6 +92,10 @@ class CliReporter:
         table.add_row("Live / found", f"{result.enumeration.live_hosts} / "
                       f"{result.enumeration.subdomains_found}")
         table.add_row("Critical findings", str(len(result.aggregate.critical_findings)))
+        if result.evidence and result.evidence.visual_captures:
+            captures = result.evidence.visual_captures
+            saved = sum(status["state"] == "saved" for status in captures.values())
+            table.add_row("Visual capture", f"{saved}/{len(captures)} hosts")
         networks = [entry for host in result.hosts for entry in host.network.addresses
                     if entry.prefix or entry.asns]
         if networks:
@@ -108,6 +112,10 @@ class CliReporter:
             table.add_row("JSON", paths["json"])
             table.add_row("Markdown", paths["md"])
         self.console.print(table)
+        if result.evidence:
+            for host, status in sorted(result.evidence.visual_captures.items()):
+                if status["state"] != "saved":
+                    self.console.print(f"Visual {host}: {status['reason']}")
 
 
 def print_history(domain: str, scans: list[dict[str, Any]],

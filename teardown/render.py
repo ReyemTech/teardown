@@ -485,6 +485,9 @@ def render_markdown(result: ScanResult) -> str:
         parts.append(f"- Captured responses: {result.evidence.response_count}; "
                      f"omitted or truncated files: {result.evidence.omitted_count}.")
         parts.append(f"- Trusted timestamp: {result.evidence.trusted_timestamp_state}.")
+        for host, status in sorted(result.evidence.visual_captures.items()):
+            detail = f" ({status['reason']})" if status["reason"] else ""
+            parts.append(f"- Visual capture: {status['state']} for {host}{detail}.")
         if result.evidence.errors:
             parts.append("- Partial capture: " + "; ".join(result.evidence.errors[:10]))
         parts.append("")

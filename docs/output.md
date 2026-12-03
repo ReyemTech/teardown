@@ -1,7 +1,7 @@
 # Output and local storage
 
 The machine output is a `ScanResult` with `schema_version` and one
-`HostTeardown` per scanned host. Schema 1.7 is defined by the dataclasses in
+`HostTeardown` per scanned host. Schema 1.8 is defined by the dataclasses in
 [`models.py`](../teardown/models.py). Consumers should check `schema_version`,
 use documented fields rather than parsing Markdown, and tolerate absent
 optional observations. Renaming or reshaping a field requires a schema bump.
@@ -14,6 +14,10 @@ security judgment. `--json-only` writes JSON to stdout instead of report files.
 Both modes save `evidence/bundle.zip` by default. Evidence paths in JSON are
 relative to `evidence.report_dir`; the bundle manifest records file hashes,
 raw transfer hashes and explicit omissions.
+`evidence.visual_captures` records per-host visual capture state, retained file
+count, and a reason when capture was withheld or unavailable. Public CSP nonce
+and CSRF metadata can be screened in memory for screenshots and PDF while raw
+HTML and MHTML containing those values remain excluded from the archive.
 
 ## History, cache, and artifacts
 

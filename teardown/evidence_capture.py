@@ -52,6 +52,7 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
     seen: set[str] = set()
     assets: set[str] = set()
     pages: list[dict] = []
+    browser_attempts = 0
     while queue and len(pages) < max_pages:
         page_url, level = queue.pop(0)
         if page_url in seen or not _allowed(page_url, host) or (level > 0 and not permitted(page_url)):
@@ -69,6 +70,10 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
         html = response.text.encode("utf-8")
         if contains_secret(html):
             store.errors.append(f"HTML omitted for sensitive content: {safe_url(effective_url)}")
+            if browser:
+                browser_attempts += 1
+                await capture_browser(effective_url, store, prefix, visual_only=True,
+                                      fetcher=fetcher if isinstance(fetcher, HttpClient) else None)
             continue
         store.save_bytes(f"{prefix}/server.html", html, source_url=effective_url)
         extracted = extract_page(response.text, effective_url)
@@ -77,6 +82,7 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
         pages.append({"url": safe_url(effective_url), "content_sha256": hashlib.sha256(html).hexdigest(),
                       "path": f"{prefix}/server.html"})
         if browser:
+            browser_attempts += 1
             await capture_browser(effective_url, store, prefix,
                                   fetcher=fetcher if isinstance(fetcher, HttpClient) else None)
         for raw in extracted["assets"]:
@@ -117,4 +123,5 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
     crawl = {"host": host, "pages": pages, "asset_count": min(len(assets), max_assets),
              "robots_state": robots_state}
     store.save_bytes(f"hosts/{host}/crawl.json", json.dumps(crawl, indent=2).encode())
+    store.note_visual_capture(host, attempted=bool(browser_attempts), enabled=browser)
     return crawl

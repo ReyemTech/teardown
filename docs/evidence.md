@@ -83,6 +83,12 @@ machine's observed egress address, not any target origin.
 Visual files are binary and cannot be reliably redacted. Capture omits them
 when the rendered DOM matches known secret patterns, and their manifest entries
 say they received a DOM screen only. Review screenshots and PDFs before sharing.
+The manifest and scan JSON also record `visual_captures` by host, including
+whether desktop/mobile screenshots and PDF were saved, withheld for sensitive
+content, or unavailable. A public CSP nonce or CSRF attribute can be ignored
+for the in-memory visual screen, but token-bearing raw HTML and MHTML still
+fail the archive screen and are omitted. The CLI summary and Markdown report
+show the resulting visual status and reason.
 
 To verify a bundle, compare the report's manifest hash with
 `shasum -a 256 manifest.json`, then compare each stored file with its manifest

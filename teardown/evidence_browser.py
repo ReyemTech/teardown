@@ -7,7 +7,7 @@ import re
 from urllib.parse import urljoin, urlsplit
 from collections.abc import Awaitable, Callable
 
-from .evidence import EvidenceStore, contains_secret
+from .evidence import EvidenceStore, contains_secret, contains_visual_secret
 from .http_client import HttpClient, USER_AGENT
 from .safety import has_sensitive_query, is_sensitive_name
 
@@ -77,7 +77,7 @@ async def _has_populated_browser_input(page) -> bool:
     return False
 
 
-async def _unsafe_browser_frames(page) -> bool:
+async def _unsafe_browser_frames(page, *, visual_only: bool = False) -> bool:
     """Inspect bounded rendered markup in every frame, including ordinary text."""
     try:
         frames = list(page.frames)
@@ -88,17 +88,19 @@ async def _unsafe_browser_frames(page) -> bool:
             if not isinstance(html, str):
                 return True
             encoded = html.encode("utf-8")
-            if len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True):
+            sensitive = (contains_visual_secret(encoded, content_type="text/html") if visual_only
+                         else contains_secret(encoded, text_hint=True))
+            if len(encoded) > _MAX_FRAME_HTML_BYTES or sensitive:
                 return True
     except Exception:
         return True
     return False
 
 
-async def _browser_screen_reason(page) -> str | None:
+async def _browser_screen_reason(page, *, visual_only: bool = False) -> str | None:
     if await _has_populated_browser_input(page):
         return "populated credential input"
-    if await _unsafe_browser_frames(page):
+    if await _unsafe_browser_frames(page, visual_only=visual_only):
         return "sensitive frame"
     return None
 
@@ -117,14 +119,16 @@ class BrowserRequestGuard:
     """Fetch each browser hop explicitly so no redirect escapes route checks."""
 
     def __init__(self, context, host: str, store: EvidenceStore, *,
-                 fetch_one: Callable[..., Awaitable]) -> None:
+                 fetch_one: Callable[..., Awaitable], visual_only: bool = False) -> None:
         self.context = context
         self.host = host
         self.store = store
         self.fetch_one = fetch_one
+        self.visual_only = visual_only
         self.requests = 0
         self.lock = asyncio.Lock()
         self.incomplete = False
+        self.sensitive_resource = False
 
     async def handle(self, route) -> None:
         request = route.request
@@ -199,9 +203,12 @@ class BrowserRequestGuard:
             mime = content_type.split(";", 1)[0].strip().lower()
             binary_media = (mime.startswith(("image/", "font/", "audio/", "video/"))
                             and mime != "image/svg+xml")
-            if (not binary_media
-                    and contains_secret(response.body, content_type=content_type)):
+            sensitive = (contains_visual_secret(response.body, content_type=content_type)
+                         if self.visual_only and mime == "text/html"
+                         else contains_secret(response.body, content_type=content_type))
+            if not binary_media and sensitive:
                 self.incomplete = True
+                self.sensitive_resource = True
                 self.store.errors.append("Chromium resource blocked: sensitive content")
                 await route.abort()
                 return
@@ -240,14 +247,15 @@ async def resolve_browser_navigation(url: str, host: str, store: EvidenceStore,
 
 async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                           *, timeout_ms: int = 15000,
-                          fetcher: HttpClient | None = None) -> None:
+                          fetcher: HttpClient | None = None,
+                          visual_only: bool = False) -> None:
     """Capture one same-host page. Report missing Chromium as partial evidence."""
+    host = urlsplit(url).hostname
     try:
         from playwright.async_api import async_playwright
     except ImportError:
-        store.errors.append("Playwright unavailable; install tech-teardown[evidence]")
+        store.errors.append(f"Playwright unavailable for {host}: install tech-teardown[evidence]")
         return
-    host = urlsplit(url).hostname
     if not host or not browser_request_allowed(url, "GET", {}, host):
         store.errors.append("Chromium navigation blocked: unsafe URL")
         return
@@ -266,7 +274,8 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                                                 service_workers="block", accept_downloads=False,
                                                 viewport={"width": 1440, "height": 900})
             guard = BrowserRequestGuard(context, host, store,
-                                        fetch_one=client.browser_fetch_one)
+                                        fetch_one=client.browser_fetch_one,
+                                        visual_only=visual_only)
             # Context routing also covers the first request of a popup. A
             # page route only attaches after that initial navigation starts.
             await context.route("**/*", guard.handle)
@@ -289,10 +298,11 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             await page.goto(navigation_url, wait_until="domcontentloaded", timeout=timeout_ms)
             await page.wait_for_timeout(500)
             if guard.incomplete:
-                store.errors.append(f"Browser artifacts omitted for incomplete capture: {host}")
+                reason = "sensitive resource" if guard.sensitive_resource else "incomplete capture"
+                store.errors.append(f"Browser artifacts omitted for {reason}: {host}")
                 await browser.close()
                 return
-            screen_reason = await _browser_screen_reason(page)
+            screen_reason = await _browser_screen_reason(page, visual_only=visual_only)
             if screen_reason:
                 store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                 await browser.close()
@@ -315,7 +325,9 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 await browser.close()
                 return
             encoded = dom.encode("utf-8")
-            if len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True):
+            sensitive = (contains_visual_secret(encoded, content_type="text/html") if visual_only
+                         else contains_secret(encoded, text_hint=True))
+            if len(encoded) > _MAX_FRAME_HTML_BYTES or sensitive:
                 store.errors.append(f"Browser artifacts omitted for sensitive DOM: {host}")
                 await browser.close()
                 return
@@ -333,7 +345,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 stage(f"{prefix}/page.pdf", await page.pdf(print_background=True),
                       sanitize=False, safety_note=visual_note)
                 await page.set_viewport_size({"width": 390, "height": 844})
-                screen_reason = await _browser_screen_reason(page)
+                screen_reason = await _browser_screen_reason(page, visual_only=visual_only)
                 if screen_reason:
                     store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                     await browser.close()
@@ -344,14 +356,15 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for size cap: {host}")
                 await browser.close()
                 return
-            screen_reason = await _browser_screen_reason(page)
+            screen_reason = await _browser_screen_reason(page, visual_only=visual_only)
             if screen_reason:
                 store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                 await browser.close()
                 return
             await browser.close()
             if guard.incomplete:
-                store.errors.append(f"Browser artifacts omitted for incomplete capture: {host}")
+                reason = "sensitive resource" if guard.sensitive_resource else "incomplete capture"
+                store.errors.append(f"Browser artifacts omitted for {reason}: {host}")
                 return
             for name, data, sanitize, safety_note in artifacts:
                 store.save_bytes(name, data, source_url=navigation_url,

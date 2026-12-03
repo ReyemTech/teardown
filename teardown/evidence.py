@@ -49,6 +49,12 @@ _MAX_ENTITY_PASSES = 4
 _MAX_ENTITY_INSPECTION_BYTES = 8_000_000
 _ENTITY_CANDIDATE = re.compile(r"&(?:\#[xX][0-9a-fA-F]+|\#[0-9]+|[a-zA-Z][a-zA-Z0-9]+);?")
 _CREDENTIAL_AUTOCOMPLETE = {"current-password", "new-password", "one-time-code"}
+_PUBLIC_VISUAL_TAG = re.compile(rb"<(?:script|style|meta)\b(?:\"[^\"]*\"|'[^']*'|[^'\">])*>", re.I | re.S)
+_PUBLIC_VISUAL_VALUE = rb"(?:\"[A-Za-z0-9_+./=-]{8,256}\"|'[A-Za-z0-9_+./=-]{8,256}'|[A-Za-z0-9_+./=-]{8,256})"
+_NONCE_ATTRIBUTE = re.compile(rb"\snonce\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
+_CSRF_ATTRIBUTE = re.compile(rb"\sdata-csrf\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
+_CSRF_META_NAME = re.compile(rb"\sname\s*=\s*(?:\"csrf-token\"|'csrf-token')", re.I)
+_CONTENT_ATTRIBUTE = re.compile(rb"\scontent\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
 
 
 class _CredentialInputParser(HTMLParser):
@@ -198,6 +204,26 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
     return False
 
 
+def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
+    """Screen in-memory HTML for visual capture without relaxing archive screening."""
+    if "html" not in content_type.lower():
+        return contains_secret(data, content_type=content_type)
+
+    def mask_public_metadata(match: re.Match[bytes]) -> bytes:
+        tag = match.group()
+        name = tag[1:].split(None, 1)[0].split(b">", 1)[0].lower()
+        if name in {b"script", b"style"}:
+            tag = _NONCE_ATTRIBUTE.sub(b' data-teardown-public="omitted"', tag)
+        if name == b"script":
+            tag = _CSRF_ATTRIBUTE.sub(b' data-teardown-public="omitted"', tag)
+        if name == b"meta" and _CSRF_META_NAME.search(tag):
+            tag = _CONTENT_ATTRIBUTE.sub(b' content="omitted"', tag)
+        return tag
+
+    screened = _PUBLIC_VISUAL_TAG.sub(mask_public_metadata, data)
+    return contains_secret(screened, content_type=content_type)
+
+
 def timestamp_request(sha256_hex: str) -> bytes:
     """Build an offline RFC 3161 TimeStampReq for a manifest digest."""
     digest = bytes.fromhex(sha256_hex)
@@ -224,11 +250,46 @@ class EvidenceStore:
         self.files: list[dict[str, Any]] = []
         self.responses: list[dict[str, Any]] = []
         self.errors: list[str] = []
+        self.visual_captures: dict[str, dict[str, str | int]] = {}
         self.omitted_count = 0
         self.unlisted_response_count = 0
         self._warc = io.BytesIO()
         self._warc_bytes = 0
         self.captured_at = datetime.now(timezone.utc).isoformat()
+
+    def note_visual_capture(self, host: str, *, attempted: bool, enabled: bool) -> None:
+        """Summarize retained visual files for one host without exposing page data."""
+        prefix = f"hosts/{host}/pages/"
+        visual_names = {"desktop.png", "mobile.png", "page.pdf"}
+        paths = [item["path"] for item in self.files
+                 if item["state"] == "stored" and item["path"].startswith(prefix)
+                 and Path(item["path"]).name in visual_names]
+        by_page: dict[str, set[str]] = {}
+        for path in paths:
+            by_page.setdefault(str(Path(path).parent), set()).add(Path(path).name)
+        if not enabled:
+            state, reason = "disabled", "browser capture disabled"
+        elif any(names == visual_names for names in by_page.values()):
+            state, reason = "saved", ""
+        elif paths:
+            state, reason = "partial", "some visual files were withheld"
+        elif not attempted:
+            state, reason = "omitted", "no eligible HTML page"
+        else:
+            issues = [error for error in self.errors
+                      if (error.endswith(f": {host}") and error.startswith("Browser artifacts omitted"))
+                      or error.startswith(f"Chromium capture failed for {host}:")
+                      or error.startswith(f"Playwright unavailable for {host}:")]
+            reason = issues[-1] if issues else "browser capture withheld"
+            if any(word in reason for word in ("sensitive", "credential")):
+                state = "withheld-sensitive"
+            elif "unavailable" in reason:
+                state = "unavailable"
+            elif issues:
+                state = "failed"
+            else:
+                state = "omitted"
+        self.visual_captures[host] = {"state": state, "files": len(paths), "reason": reason}
 
     def save_bytes(self, name: str, data: bytes, *, source_url: str | None = None,
                    sanitize: bool = True, safety_note: str | None = None) -> str | None:
@@ -385,6 +446,7 @@ class EvidenceStore:
         while True:
             manifest = {"schema": 1, "captured_at": self.captured_at,
                         "files": self.files, "responses": self.responses,
+                        "visual_captures": self.visual_captures,
                         "errors": sorted(set(self.errors)), "max_bytes": self.max_bytes,
                         "omitted_count": self.omitted_count,
                         "unlisted_response_count": self.unlisted_response_count}
@@ -415,6 +477,10 @@ class EvidenceStore:
                     response["body_state"] = "omitted-package-budget"
                     response["stored_sha256"] = None
                     response["stored_size"] = 0
+            else:
+                for host in self.visual_captures:
+                    if item["path"].startswith(f"hosts/{host}/pages/"):
+                        self.note_visual_capture(host, attempted=True, enabled=True)
         manifest_path.write_bytes(manifest_bytes)
         os.chmod(manifest_path, 0o600)
         bundle.write_bytes(package.getvalue())
@@ -423,4 +489,5 @@ class EvidenceStore:
                             manifest_sha256=_sha(manifest_bytes), bundle_sha256=_sha(bundle.read_bytes()),
                             file_count=sum(item["state"] == "stored" for item in self.files),
                             response_count=len(self.responses), omitted_count=self.omitted_count,
-                            errors=sorted(set(self.errors)))
+                            errors=sorted(set(self.errors)),
+                            visual_captures=dict(self.visual_captures))
