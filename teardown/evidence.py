@@ -41,6 +41,7 @@ def _source_map_path(value: str) -> bool:
 
 _TEXT_SUFFIXES = {".css", ".html", ".htm", ".js", ".json", ".map", ".mhtml",
                   ".svg", ".txt", ".xml"}
+_CREDENTIAL_AUTOCOMPLETE = {"current-password", "new-password", "one-time-code"}
 
 
 class _CredentialInputParser(HTMLParser):
@@ -56,6 +57,8 @@ class _CredentialInputParser(HTMLParser):
         populated = any(key == "value" and bool(value) for key, value in attrs)
         sensitive = any((key == "type" and (value or "").lower() == "password")
                         or (key in {"name", "id"} and is_sensitive_name(value or ""))
+                        or (key == "autocomplete" and bool(
+                            _CREDENTIAL_AUTOCOMPLETE.intersection((value or "").lower().split())))
                         for key, value in attrs)
         self.found |= populated and sensitive
 

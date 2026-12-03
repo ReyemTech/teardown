@@ -16,10 +16,23 @@ _MAX_REDIRECTS = 10
 _MAX_RESOURCE_BYTES = 4_000_000
 _MAX_BROWSER_ARTIFACT_BYTES = 16_000_000
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
-_POPULATED_CREDENTIAL_INPUT = """() => Array.from(document.querySelectorAll('input')).some(input =>
-    input.value !== '' && (input.type.toLowerCase() === 'password' ||
-    /(?:cookie|authorization|auth|api[-_]?key|(?:^|[-_])key(?:$|[-_])|token|secret|password|credential|session|signature|(?:^|[-_])sig(?:$|[-_]))/i.test(input.name) ||
-    /(?:cookie|authorization|auth|api[-_]?key|(?:^|[-_])key(?:$|[-_])|token|secret|password|credential|session|signature|(?:^|[-_])sig(?:$|[-_]))/i.test(input.id)))"""
+_POPULATED_CREDENTIAL_INPUT = r"""() => {
+    const credentialName = /(?:cookie|authorization|auth|api[-_]?key|(?:^|[-_])key(?:$|[-_])|token|secret|password|credential|session|signature|(?:^|[-_])sig(?:$|[-_]))/i;
+    const credentialAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code)(?:\s|$)/i;
+    const roots = [document];
+    let visited = 0;
+    while (roots.length) {
+        for (const node of roots.pop().querySelectorAll('*')) {
+            if (++visited > 20000) return true;
+            if (node.tagName === 'INPUT' && node.value !== '' &&
+                (node.type.toLowerCase() === 'password' ||
+                 credentialName.test(node.name) || credentialName.test(node.id) ||
+                 credentialAutocomplete.test(node.autocomplete))) return true;
+            if (node.shadowRoot) roots.push(node.shadowRoot);
+        }
+    }
+    return false;
+}"""
 
 
 def browser_request_allowed(url: str, method: str, headers: dict[str, str],

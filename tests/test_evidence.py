@@ -72,6 +72,9 @@ def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
     '<input value="correct-horse-battery-staple" name="login_password" type="text">',
     '<input id="clientSecret" value="correct-horse-battery-staple">',
     '<input type="password" value="correct&#45;horse&#45;battery&#45;staple">',
+    '<input type="text" name="login" autocomplete="current-password" value="correct-horse-battery-staple">',
+    "<INPUT VALUE='correct-horse-battery-staple' AUTOCOMPLETE='section-login new-password'>",
+    '<input value=correct-horse-battery-staple autocomplete=one-time-code>',
 ])
 def test_populated_credential_input_is_omitted_from_evidence(tmp_path, markup):
     secret = b"correct-horse-battery-staple"
@@ -454,7 +457,7 @@ async def test_browser_guard_allows_concurrent_bounded_fetches():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redirect_timing", [None, "navigation", "screenshot"])
-@pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late"])
+@pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late", "autocomplete", "shadow"])
 async def test_browser_context_guards_popup_first_request_before_navigation(
         tmp_path, monkeypatch, redirect_timing, rendered_password):
     store = EvidenceStore(tmp_path / "evidence")
@@ -507,10 +510,14 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             return "<h1>Public</h1>"
 
         async def evaluate(self, expression):
-            if "querySelectorAll('input')" in expression:
+            if "querySelectorAll('*')" in expression:
                 return (rendered_password is True
                         or (rendered_password == "mobile" and self.mobile)
-                        or (rendered_password == "late" and self.late))
+                        or (rendered_password == "late" and self.late)
+                        or (rendered_password == "autocomplete"
+                            and "node.autocomplete" in expression
+                            and "current-password" in expression)
+                        or (rendered_password == "shadow" and "shadowRoot" in expression))
             return True
 
         async def screenshot(self, **kwargs):
@@ -575,7 +582,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
     assert context.popup_route is not None
     assert context.popup_route.aborted
     assert context.socket.closed
-    if redirect_timing == "navigation" or (redirect_timing == "screenshot" and rendered_password is not True):
+    if redirect_timing == "navigation" or (redirect_timing == "screenshot" and rendered_password in {False, "mobile", "late"}):
         assert context.style_route.aborted
         assert fetched == ["https://example.com/", "https://example.com/css/site.css"]
         assert not list((store.root / "browser").glob("*"))
