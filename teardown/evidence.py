@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import io
 import json
 import os
@@ -44,6 +45,9 @@ _TEXT_SUFFIXES = {".css", ".html", ".htm", ".js", ".json", ".map", ".mhtml",
 _MAX_JSON_INSPECTION_BYTES = 2_000_000
 _MAX_JSON_INSPECTION_NODES = 20_000
 _MAX_JSON_INSPECTION_CHARS = 1_000_000
+_MAX_ENTITY_PASSES = 4
+_MAX_ENTITY_INSPECTION_BYTES = 8_000_000
+_ENTITY_CANDIDATE = re.compile(r"&(?:\#[xX][0-9a-fA-F]+|\#[0-9]+|[a-zA-Z][a-zA-Z0-9]+);?")
 _CREDENTIAL_AUTOCOMPLETE = {"current-password", "new-password", "one-time-code"}
 
 
@@ -93,6 +97,20 @@ def _text_encoding(data: bytes, content_type: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _normalize_entities(text: str) -> str | None:
+    """Decode bounded entity layers; None means the text cannot be screened fully."""
+    for _ in range(_MAX_ENTITY_PASSES):
+        if "&" not in text:
+            return text
+        decoded = html.unescape(text)
+        if decoded == text:
+            return text
+        if len(decoded.encode("utf-8")) > _MAX_ENTITY_INSPECTION_BYTES:
+            return None
+        text = decoded
+    return None if _ENTITY_CANDIDATE.search(text) else text
+
+
 def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = False,
                     source_map: bool = False, outcome: list[str] | None = None) -> bool:
     def uninspectable(reason: str) -> bool:
@@ -109,7 +127,7 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
                or any(word in content_type.lower() for word in
                       ("json", "javascript", "xml", "svg")))
     encoding = _text_encoding(data, content_type)
-    if len(data) > 8_000_000:
+    if len(data) > _MAX_ENTITY_INSPECTION_BYTES:
         if source_map or textual or nul_present or encoding is not None:
             return uninspectable("omitted-inspection-budget")
         return False
@@ -124,9 +142,12 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
         return False
     if "\x00" in decoded:
         return uninspectable("omitted-uninspected")
-    if _has_populated_credential_input(decoded):
+    normalized_text = _normalize_entities(decoded)
+    if normalized_text is None:
+        return uninspectable("omitted-inspection-budget")
+    if _has_populated_credential_input(normalized_text):
         return True
-    normalized = decoded.encode("utf-8")
+    normalized = normalized_text.encode("utf-8")
     if (_SENSITIVE_BODY.search(normalized) or _QUOTED_CREDENTIAL.search(normalized)
             or _KNOWN_TOKENS.search(normalized) or _BEARER.search(normalized)
             or _URI_PASSWORD.search(normalized)):
@@ -134,6 +155,9 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
     from .collectors.html_js import detect_secret_leaks
 
     def secret_text(value: str) -> bool:
+        value = _normalize_entities(value)
+        if value is None:
+            return uninspectable("omitted-inspection-budget")
         encoded = value.encode("utf-8")
         return bool(_SENSITIVE_BODY.search(encoded) or _QUOTED_CREDENTIAL.search(encoded)
                     or _KNOWN_TOKENS.search(encoded) or _BEARER.search(encoded)
@@ -141,7 +165,7 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
                     or any(leak.type not in {"ga_measurement_id", "stripe_pk"}
                            for leak in detect_secret_leaks(value, "")))
 
-    if secret_text(decoded):
+    if secret_text(normalized_text):
         return True
     if source_map or decoded.lstrip().startswith(("{", "[")):
         max_json_bytes = MAX_ARTIFACT_BYTES if source_map else _MAX_JSON_INSPECTION_BYTES

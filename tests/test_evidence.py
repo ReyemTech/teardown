@@ -67,6 +67,57 @@ def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
 
 
 @pytest.mark.parametrize("markup", [
+    b'<pre>{&quot;password&quot;:&quot;correct-horse-battery-staple&quot;}</pre>',
+    b'<pre>{&#34;password&#34;:&#x22;correct-horse-battery-staple&#x22;}</pre>',
+    b'<pre>{&amp;quot;password&amp;quot;:&amp;quot;correct-horse-battery-staple&amp;quot;}</pre>',
+])
+def test_html_entity_encoded_password_is_omitted_from_file_warc_and_zip(tmp_path, markup):
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/", "GET", 200,
+                      {"content-type": "text/html"}, markup)
+    assert store.save_bytes("server.html", markup) is None
+    store.finalize()
+    assert store.responses[0]["raw_sha256"] == hashlib.sha256(markup).hexdigest()
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert store.files[0]["state"] == "omitted-sensitive"
+    assert not (store.root / "server.html").exists()
+    assert markup not in (store.root / "responses.warc").read_bytes()
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(markup not in archive.read(name) for name in archive.namelist())
+
+
+def test_harmless_html_entities_remain_storable(tmp_path):
+    markup = b'<pre>Tom &amp; Jerry said &quot;hello&quot; &#x26; goodbye.</pre>'
+    assert not contains_secret(markup, content_type="text/html")
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/", "GET", 200,
+                      {"content-type": "text/html"}, markup)
+    assert store.save_bytes("server.html", markup) == "server.html"
+    store.finalize()
+    assert store.responses[0]["body_state"] == "stored"
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert archive.read("server.html") == markup
+
+
+def test_utf16_html_entities_are_screened_after_charset_decoding():
+    markup = '<pre>{&#34;password&#34;:&#34;correct-horse-battery-staple&#34;}</pre>'
+    assert contains_secret(markup.encode("utf-16"), content_type="text/html")
+
+
+def test_json_string_entities_are_screened_after_json_decoding():
+    body = (b'{"source":"{\\u0026quot;password\\u0026quot;:'
+            b'\\u0026quot;correct-horse-battery-staple\\u0026quot;}"}')
+    assert contains_secret(body, content_type="application/json")
+
+
+def test_excessive_entity_nesting_fails_closed():
+    markup = b"&amp;amp;amp;amp;amp;amp;amp;amp;amp;amp;quot;"
+    outcome = []
+    assert contains_secret(markup, content_type="text/html", outcome=outcome)
+    assert outcome == ["omitted-inspection-budget"]
+
+
+@pytest.mark.parametrize("markup", [
     '<input type="password" name="password" value="correct-horse-battery-staple">',
     "<INPUT VALUE='correct-horse-battery-staple' TYPE='PASSWORD'>",
     '<input value=correct-horse-battery-staple type=password>',
@@ -789,6 +840,15 @@ async def test_browser_frame_content_screen_fails_closed_on_error_and_oversize()
     assert await _unsafe_browser_frames(SimpleNamespace(frames=[Frame(None)]))
     assert await _unsafe_browser_frames(SimpleNamespace(frames=[Frame("x" * 4_000_001)]))
     assert await _unsafe_browser_frames(SimpleNamespace(frames=[Frame("<p>public</p>")] * 17))
+
+
+@pytest.mark.asyncio
+async def test_browser_frame_content_screens_html_entities():
+    class Frame:
+        async def evaluate(self, expression):
+            return '<pre>{&quot;password&quot;:&quot;correct-horse-battery-staple&quot;}</pre>'
+
+    assert await _unsafe_browser_frames(SimpleNamespace(frames=[Frame()]))
 
 
 @pytest.mark.asyncio
