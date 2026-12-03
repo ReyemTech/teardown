@@ -206,7 +206,8 @@ class BrowserRequestGuard:
             binary_media = (mime.startswith(("image/", "font/", "audio/", "video/"))
                             and mime != "image/svg+xml")
             sensitive = (contains_visual_secret(response.body, content_type=content_type)
-                         if self.visual_only and mime in {"text/html", "text/javascript", "application/javascript"}
+                         if self.visual_only and mime in {"text/html", "text/javascript",
+                                                          "application/javascript", "application/x-javascript"}
                          else contains_secret(response.body, content_type=content_type))
             if not binary_media and sensitive:
                 self.incomplete = True

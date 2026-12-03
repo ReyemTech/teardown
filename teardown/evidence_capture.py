@@ -52,8 +52,9 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
     seen: set[str] = set()
     assets: set[str] = set()
     pages: list[dict] = []
+    examined_pages = 0
     browser_attempts = 0
-    while queue and len(pages) < max_pages:
+    while queue and examined_pages < max_pages:
         page_url, level = queue.pop(0)
         if page_url in seen or not _allowed(page_url, host) or (level > 0 and not permitted(page_url)):
             continue
@@ -66,7 +67,9 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
                 "html" not in response.headers.get("content-type", "text/html")):
             continue
         seen.add(effective_url)
-        prefix = f"hosts/{host}/pages/{len(pages):02d}-{hashlib.sha256(effective_url.encode()).hexdigest()[:8]}"
+        page_index = examined_pages
+        examined_pages += 1
+        prefix = f"hosts/{host}/pages/{page_index:02d}-{hashlib.sha256(effective_url.encode()).hexdigest()[:8]}"
         html = response.text.encode("utf-8")
         if contains_secret(html):
             store.errors.append(f"HTML omitted for sensitive content: {safe_url(effective_url)}")

@@ -65,8 +65,11 @@ _JS_HIGH_RISK_ASSIGNMENT = re.compile(
 # Screen long numeric-looking auth values without depending on JavaScript number grammar.
 _JS_NUMERIC_START = rb"(?P<numeric>[+-]?(?:[0-9]|\.[0-9]))"
 _JS_NUMERIC_TOKEN_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.$"
+# Template literals may span lines and contain escaped backticks. Treat a
+# direct auth-field assignment to one as sensitive before Chromium executes it.
+_JS_TEMPLATE_LITERAL = rb"`(?:\\[\s\S]|[^`\\]){4,}`"
 _JS_VISUAL_LITERAL = (
-    rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|`[^`\r\n]{4,}`|"
+    rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|" + _JS_TEMPLATE_LITERAL + rb"|"
     + _JS_NUMERIC_START + rb")"
 )
 # Grouping parentheses and comments may precede a literal without changing its value.
@@ -331,9 +334,11 @@ class EvidenceStore:
         """Summarize retained visual files for one host without exposing page data."""
         prefix = f"hosts/{host}/pages/"
         visual_names = {"desktop.png", "mobile.png", "page.pdf"}
-        paths = [item["path"] for item in self.files
-                 if item["state"] == "stored" and item["path"].startswith(prefix)
-                 and Path(item["path"]).name in visual_names]
+        visual_files = [item for item in self.files
+                        if item["path"].startswith(prefix)
+                        and Path(item["path"]).name in visual_names]
+        paths = [item["path"] for item in visual_files if item["state"] == "stored"]
+        omissions = [item for item in visual_files if item["state"] != "stored"]
         by_page: dict[str, set[str]] = {}
         for path in paths:
             by_page.setdefault(str(Path(path).parent), set()).add(Path(path).name)
@@ -342,15 +347,21 @@ class EvidenceStore:
                   or error.startswith(f"Chromium capture failed for {host}:")
                   or error.startswith(f"Playwright unavailable for {host}:")
                   or error == f"Visual files removed to fit ZIP byte budget: {host}"]
+        zip_budget_issue = f"Visual files removed to fit ZIP byte budget: {host}"
+        file_budget_omission = any(item["state"] == "omitted-budget" for item in omissions)
         if not enabled:
             state, reason = "disabled", "browser capture disabled"
-        elif any(names == visual_names for names in by_page.values()):
+        elif (by_page and not issues and not omissions
+              and all(names == visual_names for names in by_page.values())):
             state, reason = "saved", ""
         elif paths:
             state = "partial"
-            reason = (f"Visual files removed to fit ZIP byte budget: {host}"
-                      if f"Visual files removed to fit ZIP byte budget: {host}" in issues
-                      else "some visual files were withheld")
+            if zip_budget_issue in issues:
+                reason = zip_budget_issue
+            elif file_budget_omission:
+                reason = "some visual files omitted by byte budget"
+            else:
+                reason = issues[-1] if issues else "some visual files were withheld"
         elif not attempted:
             state, reason = "omitted", "no eligible HTML page"
         else:

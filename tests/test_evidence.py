@@ -74,6 +74,30 @@ def test_visual_capture_status_distinguishes_sensitive_and_unavailable(tmp_path)
     assert store.visual_captures["budget.example"]["state"] == "omitted-budget"
 
 
+@pytest.mark.parametrize("issue", [
+    "Browser artifacts omitted for sensitive frame: example.com",
+    "Visual files removed to fit ZIP byte budget: example.com",
+])
+def test_visual_capture_status_is_partial_when_another_page_is_withheld(tmp_path, issue):
+    store = EvidenceStore(tmp_path / "evidence")
+    for name in ("desktop.png", "mobile.png", "page.pdf"):
+        store.save_bytes(f"hosts/example.com/pages/00-home/{name}", b"visual", sanitize=False)
+    store.errors.append(issue)
+    store.note_visual_capture("example.com", attempted=True, enabled=True)
+    assert store.visual_captures["example.com"]["state"] == "partial"
+    assert store.visual_captures["example.com"]["reason"] == issue
+
+
+def test_visual_capture_status_is_partial_when_another_page_hits_file_budget(tmp_path):
+    store = EvidenceStore(tmp_path / "evidence")
+    for name in ("desktop.png", "mobile.png", "page.pdf"):
+        store.save_bytes(f"hosts/example.com/pages/00-home/{name}", b"visual", sanitize=False)
+    store.omit_file("hosts/example.com/pages/01-about/desktop.png", state="omitted-budget")
+    store.note_visual_capture("example.com", attempted=True, enabled=True)
+    assert store.visual_captures["example.com"]["state"] == "partial"
+    assert "budget" in store.visual_captures["example.com"]["reason"]
+
+
 @pytest.mark.parametrize("attribute", ["nonce", "data-csrf"])
 @pytest.mark.parametrize("value", [
     '"password=real-secret-123456"',
@@ -146,6 +170,7 @@ def test_visual_screen_never_masks_credentials_inside_public_attributes(attribut
     (b'const state=.1??nextState', False),
     (b'const unrelatedValue=123456', False),
     (b'const userState="ready"', False),
+    (b'const welcome=`Hello\nworld`;document.body.textContent=welcome', False),
     (b'const key="sk_live_1234567890abcdef"', True),
 ])
 def test_visual_js_screen_allows_minified_code_but_blocks_credentials(body, expected):
@@ -172,6 +197,15 @@ def test_visual_js_screen_handles_parenthesized_auth_literals(body, expected):
     assert contains_visual_secret(body, content_type="application/javascript") is expected
 
 
+@pytest.mark.parametrize("body", [
+    b'const ticket=`\nST-0123456789abcdefgh\n`;document.body.textContent=ticket',
+    b'const token=(/* public */ `prefix-${secretValue}\n`)',
+    b'const ticket=`\\`ST-0123456789abcdefgh`',
+])
+def test_visual_js_screen_blocks_multiline_auth_templates(body):
+    assert contains_visual_secret(body, content_type="application/javascript")
+
+
 @pytest.mark.parametrize("body,content_type", [
     ('password="correct-horse-battery-staple"'.encode("utf-16"), "application/javascript"),
     ('token="actual-secret-value"'.encode("utf-16-le"),
@@ -182,19 +216,33 @@ def test_visual_js_screen_catches_utf16_credentials(body, content_type):
 
 
 @pytest.mark.asyncio
-async def test_visual_only_browser_guard_keeps_safe_js_out_of_archive(tmp_path):
+@pytest.mark.parametrize("content_type", ["application/javascript", "application/x-javascript"])
+async def test_visual_only_browser_guard_keeps_safe_js_out_of_archive(tmp_path, content_type):
     js = b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}'
     store = EvidenceStore(tmp_path / "evidence")
     store.record_http("https://example.com/app.js", "GET", 200,
                       {"content-type": "application/javascript"}, js)
     assert store.responses[-1]["body_state"] == "omitted-sensitive"
     context = _BrowserContext()
-    route = _BrowserRoute([_BrowserResponse(200, {"content-type": "application/javascript"}, js)],
+    route = _BrowserRoute([_BrowserResponse(200, {"content-type": content_type}, js)],
                           context, _BrowserRequest(url="https://example.com/app.js"))
     guard = BrowserRequestGuard(context, "example.com", store,
                                 fetch_one=route.fetch, visual_only=True)
     await guard.handle(route)
     assert route.fulfilled and not route.aborted and not guard.incomplete
+
+
+@pytest.mark.asyncio
+async def test_visual_only_browser_guard_blocks_multiline_ticket_template(tmp_path):
+    js = b'const ticket=`\nST-0123456789abcdefgh\n`;document.body.textContent=ticket'
+    store = EvidenceStore(tmp_path / "evidence")
+    context = _BrowserContext()
+    route = _BrowserRoute([_BrowserResponse(200, {"content-type": "application/javascript"}, js)],
+                          context, _BrowserRequest(url="https://example.com/app.js"))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, visual_only=True)
+    await guard.handle(route)
+    assert route.aborted and not route.fulfilled and guard.sensitive_resource
 
 
 def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
@@ -1489,6 +1537,43 @@ async def test_token_html_skips_archive_but_attempts_visual_capture(tmp_path, mo
     assert calls[0][1]["visual_only"] is True
     assert not list(store.root.rglob("server.html"))
     assert "HTML omitted for sensitive content: https://example.com/" in store.errors
+
+
+@pytest.mark.asyncio
+async def test_visual_only_page_consumes_crawl_page_budget(tmp_path, monkeypatch):
+    from teardown import evidence_capture
+    from teardown.http_client import FetchResponse
+
+    visited = []
+    captures = []
+
+    class Fetcher:
+        async def get(self, url, **kwargs):
+            visited.append(url)
+            if url.endswith("/robots.txt"):
+                return FetchResponse(url=url, final_url=url, status=404, headers={}, text="")
+            if url.endswith("/about"):
+                page = '<p>token="private-value-123456"</p>'
+            elif url.endswith("/contact"):
+                page = "<p>Contact</p>"
+            else:
+                page = '<a href="/about">About</a><a href="/contact">Contact</a>'
+            return FetchResponse(url=url, final_url=url, status=200,
+                                 headers={"content-type": "text/html"}, text=page)
+
+    async def fake_capture(url, store, prefix, **kwargs):
+        captures.append((url, prefix, kwargs.get("visual_only", False)))
+
+    monkeypatch.setattr(evidence_capture, "capture_browser", fake_capture)
+    store = EvidenceStore(tmp_path / "evidence")
+    crawl = await capture_host("https://example.com/", Fetcher(), store,
+                               max_pages=2, max_assets=0)
+
+    assert [url for url, _, _ in captures] == [
+        "https://example.com/", "https://example.com/about"]
+    assert captures[1][2] is True
+    assert "https://example.com/contact" not in visited
+    assert [page["url"] for page in crawl["pages"]] == ["https://example.com/"]
 
 
 @pytest.mark.asyncio
