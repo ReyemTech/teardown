@@ -138,7 +138,9 @@ class BrowserRequestGuard:
         is_navigation = getattr(request, "is_navigation_request", lambda: False)()
 
         async def block(reason: str) -> None:
-            if not is_navigation and urlsplit(current_url).hostname == self.host:
+            # Frame navigations are navigation requests too; a blocked local
+            # iframe leaves the parent capture incomplete.
+            if urlsplit(current_url).hostname == self.host:
                 self.incomplete = True
             self.store.errors.append(reason)
             await route.abort()

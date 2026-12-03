@@ -1116,7 +1116,7 @@ async def test_blocked_sensitive_main_navigation_is_reported_as_withheld(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unsanitized_rendered_markup", [None, "frame", "top"])
+@pytest.mark.parametrize("unsanitized_rendered_markup", [None, "frame", "top", "blocked_iframe"])
 async def test_visual_only_static_capture_disables_canvas_script(
         tmp_path, monkeypatch, unsanitized_rendered_markup):
     html = ('<style>script {display:block}'
@@ -1133,6 +1133,8 @@ async def test_visual_only_static_capture_disables_canvas_script(
     if unsanitized_rendered_markup == "frame":
         html += ('<iframe src="data:text/html;base64,'
                  + base64.b64encode(embedded_html.encode()).decode() + '"></iframe>')
+    elif unsanitized_rendered_markup == "blocked_iframe":
+        html += '<iframe src="/frame"></iframe>'
     assert contains_secret(html.encode(), content_type="text/html")
     assert not contains_visual_secret(html.encode(), content_type="text/html")
     store = EvidenceStore(tmp_path / "evidence")
@@ -1151,6 +1153,13 @@ async def test_visual_only_static_capture_disables_canvas_script(
             await self.context.handler(route)
             assert route.fulfilled and not route.aborted
             self.rendered_html = route.fulfilled["body"].decode()
+            if unsanitized_rendered_markup == "blocked_iframe":
+                frame_url = "https://example.com/frame"
+                self.context.cookie_urls.add(frame_url)
+                frame_route = _BrowserRoute([], self.context,
+                                            _BrowserRequest(frame_url, navigation=True))
+                await self.context.handler(frame_route)
+                assert frame_route.aborted and frame_route.fulfilled is None
             if self.context.java_script_enabled:
                 self.context.canvas_script_executions += 1
 
@@ -1168,13 +1177,13 @@ async def test_visual_only_static_capture_disables_canvas_script(
 
         async def screenshot(self, **kwargs):
             markup = self.rendered_html
-            if unsanitized_rendered_markup:
+            if unsanitized_rendered_markup in {"frame", "top"}:
                 markup += embedded_html
             return ("static screenshot: " + markup).encode()
 
         async def pdf(self, **kwargs):
             markup = self.rendered_html
-            if unsanitized_rendered_markup:
+            if unsanitized_rendered_markup in {"frame", "top"}:
                 markup += embedded_html
             return ("static pdf: " + markup).encode()
 
@@ -1228,7 +1237,9 @@ async def test_visual_only_static_capture_disables_canvas_script(
     assert contexts[0].java_script_enabled is False
     assert contexts[0].canvas_script_executions == 0
     if unsanitized_rendered_markup:
-        assert f"Browser artifacts omitted for sensitive frame: example.com" in store.errors
+        reason = ("incomplete capture" if unsanitized_rendered_markup == "blocked_iframe"
+                  else "sensitive frame")
+        assert f"Browser artifacts omitted for {reason}: example.com" in store.errors
         assert not list((store.root / "browser").glob("*"))
         return
     for name in ("desktop.png", "mobile.png", "page.pdf"):
