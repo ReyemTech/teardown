@@ -87,9 +87,13 @@ def test_visual_screen_never_masks_credentials_inside_public_attributes(attribut
 
 @pytest.mark.parametrize("body,expected", [
     (b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}', False),
+    (b'const userState="ready";trackingCode=nextCode;nonce="style_nonce"', False),
     (b'token="actual-secret-value"', True),
     (b'const config={"token":"actual-secret-value"}', True),
     (b'api_key=realSecretValue', True),
+    (b'const userPassword="correct-horse-battery-staple";document.body.textContent=userPassword', True),
+    (b'const operatorApiKey="real-secret-value"', True),
+    (b'const userToken="actual-secret-value"', True),
     (b'const key="sk_live_1234567890abcdef"', True),
 ])
 def test_visual_js_screen_allows_minified_code_but_blocks_credentials(body, expected):
@@ -995,6 +999,19 @@ async def test_browser_blocked_same_host_asset_marks_capture_incomplete():
     guard = BrowserRequestGuard(context, "example.com", store, fetch_one=asset.fetch)
     await guard.handle(asset)
     assert asset.aborted and guard.incomplete
+
+
+@pytest.mark.asyncio
+async def test_browser_blocked_off_host_asset_keeps_capture_eligible():
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    asset = _BrowserRoute([], context, _BrowserRequest(url="https://cdn.example.net/style.css"))
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=asset.fetch)
+    await guard.handle(asset)
+    assert asset.aborted and not asset.fulfilled
+    assert asset.fetched == []
+    assert not guard.incomplete
 
 
 @pytest.mark.asyncio

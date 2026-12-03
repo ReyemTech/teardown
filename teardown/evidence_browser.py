@@ -158,7 +158,7 @@ class BrowserRequestGuard:
                 return
             if not browser_request_allowed(current_url, method, headers, self.host,
                                            cookies_present=cookies_present):
-                if not is_navigation:
+                if not is_navigation and urlsplit(current_url).hostname == self.host:
                     self.incomplete = True
                 self.store.errors.append("Chromium request blocked: credential, scope, or method")
                 await route.abort()

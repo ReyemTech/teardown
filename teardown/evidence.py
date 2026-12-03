@@ -58,12 +58,12 @@ _CSRF_ATTRIBUTE = re.compile(rb"\sdata-csrf\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I
 _CSRF_META_NAME = re.compile(rb"\sname\s*=\s*(?:\"csrf-token\"|'csrf-token')", re.I)
 _CONTENT_ATTRIBUTE = re.compile(rb"\scontent\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
 _JS_HIGH_RISK_ASSIGNMENT = re.compile(
-    rb"(?i)\b(?:api[_-]?key|(?:client|private)[_-]?secret|secret|password|"
+    rb"(?i)(?:api[_-]?key|(?:client|private)[_-]?secret|secret|password|"
     rb"authorization|bearer|private[_-]?key|session[_-]?id|credential)\s*[:=]\s*"
     rb"[^\s,;<>]{4,}"
 )
 _JS_LITERAL_TOKEN = re.compile(
-    rb"(?i)\b(?:token|(?:access|refresh|id)[_-]?token|csrf)\s*[:=]\s*"
+    rb"(?i)(?:token|(?:access|refresh|id)[_-]?token|csrf)\s*[:=]\s*"
     rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|`[^`\r\n]{4,}`)"
 )
 _JS_JWT = re.compile(rb"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
