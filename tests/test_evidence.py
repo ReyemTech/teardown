@@ -886,6 +886,36 @@ async def test_explicit_same_host_crawl_request_blocks_redirect(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("markup,source", [
+    ('<a href="/about">About</a>', "/about"),
+    ('<script src="/app.js"></script>', "/app.js"),
+])
+@pytest.mark.parametrize("destination", [
+    "/callback?code=private-code&state=private-state",
+    "https://user:password@example.com/callback",
+])
+async def test_crawl_redirect_never_requests_sensitive_destination(
+        tmp_path, markup, source, destination):
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        if request.url.path == "/":
+            return httpx.Response(200, text=markup,
+                                  headers={"content-type": "text/html"})
+        if request.url.path == source:
+            return httpx.Response(302, headers={"location": destination})
+        return httpx.Response(404)
+
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(handler)) as client:
+        await capture_host("https://example.com/", client, store, browser=False)
+    assert f"https://example.com{source}" in seen
+    assert not any("/callback" in request for request in seen)
+
+
+@pytest.mark.asyncio
 async def test_http_client_rejects_url_credentials():
     seen = []
 

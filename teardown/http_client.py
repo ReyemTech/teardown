@@ -290,7 +290,8 @@ class HttpClient:
             parts = urlsplit(candidate)
             if parts.scheme not in ("http", "https") or parts.username or parts.password:
                 return False
-            if same_host_redirects and parts.hostname != requested_host:
+            if same_host_redirects and (parts.hostname != requested_host or
+                                        has_sensitive_query(candidate)):
                 return False
             if external:
                 if parts.scheme != "https" or parts.hostname != requested_host:
