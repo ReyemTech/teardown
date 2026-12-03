@@ -94,7 +94,12 @@ def _text_encoding(data: bytes, content_type: str) -> str | None:
 
 
 def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = False,
-                    source_map: bool = False) -> bool:
+                    source_map: bool = False, outcome: list[str] | None = None) -> bool:
+    def uninspectable(reason: str) -> bool:
+        if outcome is not None:
+            outcome.append(reason)
+        return True
+
     if (_SENSITIVE_BODY.search(data) or _QUOTED_CREDENTIAL.search(data)
             or _KNOWN_TOKENS.search(data) or _BEARER.search(data)
             or _URI_PASSWORD.search(data)):
@@ -105,16 +110,20 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
                       ("json", "javascript", "xml", "svg")))
     encoding = _text_encoding(data, content_type)
     if len(data) > 8_000_000:
-        return source_map or textual or nul_present or encoding is not None
+        if source_map or textual or nul_present or encoding is not None:
+            return uninspectable("omitted-inspection-budget")
+        return False
     if nul_present and encoding is None:
         # An undeclared binary-looking body could be UTF-16 without a BOM.
-        return True
+        return uninspectable("omitted-uninspected")
     try:
         decoded = data.decode(encoding or "utf-8", errors="strict")
     except (LookupError, UnicodeError):
-        return source_map or textual or encoding is not None
+        if source_map or textual or encoding is not None:
+            return uninspectable("omitted-uninspected")
+        return False
     if "\x00" in decoded:
-        return True
+        return uninspectable("omitted-uninspected")
     if _has_populated_credential_input(decoded):
         return True
     normalized = decoded.encode("utf-8")
@@ -135,12 +144,14 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
     if secret_text(decoded):
         return True
     if source_map or decoded.lstrip().startswith(("{", "[")):
-        if len(data) > _MAX_JSON_INSPECTION_BYTES:
-            return True
+        max_json_bytes = MAX_ARTIFACT_BYTES if source_map else _MAX_JSON_INSPECTION_BYTES
+        max_json_chars = MAX_ARTIFACT_BYTES if source_map else _MAX_JSON_INSPECTION_CHARS
+        if len(data) > max_json_bytes:
+            return uninspectable("omitted-inspection-budget")
         try:
             parsed = json.loads(decoded)
         except (ValueError, RecursionError, MemoryError):
-            return source_map
+            return uninspectable("omitted-uninspected") if source_map else False
         pending = [parsed]
         nodes = 0
         characters = 0
@@ -148,7 +159,7 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
             item = pending.pop()
             nodes += 1
             if nodes > _MAX_JSON_INSPECTION_NODES:
-                return True
+                return uninspectable("omitted-inspection-budget")
             if isinstance(item, dict):
                 pending.extend(item.keys())
                 pending.extend(item.values())
@@ -156,7 +167,9 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
                 pending.extend(item)
             elif isinstance(item, str):
                 characters += len(item)
-                if characters > _MAX_JSON_INSPECTION_CHARS or secret_text(item):
+                if characters > max_json_chars:
+                    return uninspectable("omitted-inspection-budget")
+                if secret_text(item):
                     return True
     return False
 
@@ -207,11 +220,13 @@ class EvidenceStore:
             self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
                                "raw_sha256": original_hash, "state": state})
             return None
+        outcome: list[str] = []
         if sanitize and contains_secret(data, text_hint=path.suffix.lower() in _TEXT_SUFFIXES,
-                                        source_map=source_map):
+                                        source_map=source_map, outcome=outcome):
             self.omitted_count += 1
             self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
-                               "raw_sha256": original_hash, "state": "omitted-sensitive"})
+                               "raw_sha256": original_hash,
+                               "state": outcome[0] if outcome else "omitted-sensitive"})
             return None
         reserved = 0 if name == "responses.warc" else self._warc_bytes
         if len(data) + self.used_bytes + reserved > self.payload_limit:
@@ -267,14 +282,15 @@ class EvidenceStore:
                          and (len(raw_body) > MAX_ARTIFACT_BYTES
                               or (inspected_body is not None
                                   and len(inspected_body) > MAX_ARTIFACT_BYTES)))
+        outcome: list[str] = []
         sensitive = (not oversized_map and not encoded
                      and contains_secret(raw_body, content_type=content_type,
-                                         source_map=source_map))
+                                         source_map=source_map, outcome=outcome))
         if (not oversized_map and not sensitive and inspected_body is not None
                 and (encoded or inspected_body != raw_body)):
             sensitive = contains_secret(inspected_body, content_type=content_type,
-                                        source_map=source_map)
-        state = ("omitted-sensitive" if sensitive else
+                                        source_map=source_map, outcome=outcome)
+        state = ((outcome[0] if outcome else "omitted-sensitive") if sensitive else
                  "omitted-artifact-size" if oversized_map else
                  "omitted-truncated" if truncated else
                  "omitted-uninspected" if not inspection_complete else "stored")

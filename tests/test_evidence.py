@@ -123,9 +123,12 @@ def test_encoded_password_is_omitted_from_warc_and_file_copy(tmp_path, encoding,
                       {"content-type": content_type}, body)
     assert store.save_bytes("assets/config.json", body) is None
     store.finalize()
-    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert store.responses[0]["body_state"] == (
+        "omitted-uninspected" if encoding == "utf-16-be" else "omitted-sensitive")
     assert store.responses[0]["raw_sha256"] == hashlib.sha256(body).hexdigest()
-    assert store.files[0]["state"] == "omitted-sensitive"
+    assert store.files[0]["state"] == (
+        "omitted-uninspected" if encoding in {"utf-16-le", "utf-16-be"}
+        else "omitted-sensitive")
     assert body not in (store.root / "responses.warc").read_bytes()
     with zipfile.ZipFile(store.root / "bundle.zip") as archive:
         assert all(body not in archive.read(name) for name in archive.namelist())
@@ -138,7 +141,7 @@ def test_uninspectable_nul_body_is_omitted(tmp_path):
                       {"content-type": "application/octet-stream"}, body)
     assert store.save_bytes("assets/data.bin", body) is None
     store.finalize()
-    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert store.responses[0]["body_state"] == "omitted-uninspected"
     assert body not in (store.root / "responses.warc").read_bytes()
 
 
@@ -232,7 +235,7 @@ def test_malformed_source_map_fails_closed(tmp_path):
                       source_map_chain=True)
     assert store.save_bytes("assets/map.txt", body,
                             source_url="https://example.com/app.js.map") is None
-    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert store.responses[0]["body_state"] == "omitted-uninspected"
 
 
 def test_json_inspection_fails_closed_before_parsing_large_document(monkeypatch):
@@ -248,6 +251,37 @@ def test_json_inspection_fails_closed_before_parsing_large_document(monkeypatch)
 def test_json_inspection_fails_closed_on_many_nodes_or_decoded_characters():
     assert contains_secret(json.dumps([0] * 25_000).encode())
     assert contains_secret(json.dumps(["a" * 600_000, "b" * 600_000]).encode())
+
+
+def test_clean_three_megabyte_source_map_is_retained(tmp_path):
+    body = json.dumps({"version": 3, "mappings": "A" * 3_000_000}).encode()
+    url = "https://example.com/app.js.map"
+    store = EvidenceStore(tmp_path / "evidence", max_bytes=10_000_000)
+    store.record_http(url, "GET", 200, {"content-type": "application/json"}, body)
+    assert store.save_bytes("assets/app.map", body, source_url=url) == "assets/app.map"
+    store.finalize()
+    assert store.responses[0]["body_state"] == "stored"
+    assert store.files[0]["state"] == "stored"
+
+
+def test_json_inspection_budget_is_not_labeled_confirmed_secret(tmp_path):
+    body = json.dumps({"version": 3, "sourcesContent": ["ok"] * 25_000}).encode()
+    url = "https://example.com/app.js.map"
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http(url, "GET", 200, {"content-type": "application/json"}, body)
+    assert store.save_bytes("assets/app.map", body, source_url=url) is None
+    assert store.responses[0]["body_state"] == "omitted-inspection-budget"
+    assert store.files[0]["state"] == "omitted-inspection-budget"
+
+
+def test_malformed_map_is_labeled_uninspected(tmp_path):
+    body = b'{"version":3,"sourcesContent":["incomplete"'
+    url = "https://example.com/app.js.map"
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http(url, "GET", 200, {"content-type": "application/json"}, body)
+    assert store.save_bytes("assets/app.map", body, source_url=url) is None
+    assert store.responses[0]["body_state"] == "omitted-uninspected"
+    assert store.files[0]["state"] == "omitted-uninspected"
 
 
 def test_record_http_screens_same_unencoded_body_once(tmp_path, monkeypatch):
