@@ -96,6 +96,15 @@ def test_visual_js_screen_allows_minified_code_but_blocks_credentials(body, expe
     assert contains_visual_secret(body, content_type="application/javascript") is expected
 
 
+@pytest.mark.parametrize("body,content_type", [
+    ('password="correct-horse-battery-staple"'.encode("utf-16"), "application/javascript"),
+    ('token="actual-secret-value"'.encode("utf-16-le"),
+     "application/javascript; charset=utf-16-le"),
+])
+def test_visual_js_screen_catches_utf16_credentials(body, content_type):
+    assert contains_visual_secret(body, content_type=content_type)
+
+
 @pytest.mark.asyncio
 async def test_visual_only_browser_guard_keeps_safe_js_out_of_archive(tmp_path):
     js = b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}'

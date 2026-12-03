@@ -225,10 +225,13 @@ def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
             text = data.decode(_text_encoding(data, content_type) or "utf-8", errors="strict")
         except (LookupError, UnicodeError):
             return True
-        if (_QUOTED_CREDENTIAL.search(data) or _KNOWN_TOKENS.search(data)
-                or _BEARER.search(data) or _URI_PASSWORD.search(data)
-                or _JS_HIGH_RISK_ASSIGNMENT.search(data) or _JS_LITERAL_TOKEN.search(data)
-                or _JS_JWT.search(data)):
+        if "\x00" in text:
+            return True
+        normalized = text.encode("utf-8")
+        if (_QUOTED_CREDENTIAL.search(normalized) or _KNOWN_TOKENS.search(normalized)
+                or _BEARER.search(normalized) or _URI_PASSWORD.search(normalized)
+                or _JS_HIGH_RISK_ASSIGNMENT.search(normalized)
+                or _JS_LITERAL_TOKEN.search(normalized) or _JS_JWT.search(normalized)):
             return True
         from .collectors.html_js import detect_secret_leaks
         return any(leak.type not in {"ga_measurement_id", "stripe_pk"}
