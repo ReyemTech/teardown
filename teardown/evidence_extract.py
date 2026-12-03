@@ -16,11 +16,14 @@ class _Page(HTMLParser):
         self.text: list[str] = []
         self.links: list[str] = []
         self.assets: list[str] = []
+        self.base_href: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = dict(attrs)
         if tag in {"script", "style", "noscript"}:
             self.skip += 1
+        if tag == "base" and self.base_href is None and values.get("href"):
+            self.base_href = values["href"]
         if tag == "a" and values.get("href"):
             self.links.append(values["href"] or "")
         for key in ("src", "href"):
@@ -40,6 +43,15 @@ class _Page(HTMLParser):
 def extract_page(html: str, url: str) -> dict:
     parser = _Page()
     parser.feed(html[:2_000_000])
+    base_url = url
+    if parser.base_href:
+        candidate = urljoin(url, parser.base_href)
+        parts = urlsplit(candidate)
+        if (parts.scheme in {"http", "https"} and parts.hostname == urlsplit(url).hostname
+                and not parts.username and not parts.password
+                and not has_sensitive_query(candidate) and len(candidate) <= 2048
+                and safe_url(candidate) == candidate):
+            base_url = candidate
     text = " ".join(parser.text)[:100_000]
     patterns = {
         "emails": r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b",
@@ -53,7 +65,7 @@ def extract_page(html: str, url: str) -> dict:
     def public_links(values: list[str], limit: int) -> list[str]:
         result = []
         for raw in values[:limit]:
-            candidate = urljoin(url, raw)
+            candidate = urljoin(base_url, raw)
             parts = urlsplit(candidate)
             if (parts.scheme not in {"http", "https"} or parts.username or parts.password or
                     has_sensitive_query(candidate) or len(candidate) > 2048):

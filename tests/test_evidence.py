@@ -202,6 +202,39 @@ def test_source_map_over_four_megabytes_is_omitted_from_warc_and_asset(tmp_path)
         assert all(body not in archive.read(name) for name in archive.namelist())
 
 
+@pytest.mark.parametrize("url,chain", [
+    ("https://example.com/app.js.map", False),
+    ("https://example.com/opaque", True),
+])
+def test_json_escaped_source_content_secret_is_omitted_everywhere(tmp_path, url, chain):
+    body = json.dumps({"version": 3, "sourcesContent": [
+        'const config = {"password":"correct-horse-battery-staple"};'
+    ]}).encode()
+    assert contains_secret(body)
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http(url, "GET", 200, {"content-type": "application/octet-stream"},
+                      body, source_map_chain=chain)
+    assert store.save_bytes("assets/map.txt", body,
+                            source_url="https://example.com/app.js.map") is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert store.files[0]["state"] == "omitted-sensitive"
+    assert body not in (store.root / "responses.warc").read_bytes()
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(body not in archive.read(name) for name in archive.namelist())
+
+
+def test_malformed_source_map_fails_closed(tmp_path):
+    body = b'{"version":3,"sourcesContent":["incomplete"'
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/opaque", "GET", 200,
+                      {"content-type": "application/octet-stream"}, body,
+                      source_map_chain=True)
+    assert store.save_bytes("assets/map.txt", body,
+                            source_url="https://example.com/app.js.map") is None
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+
+
 def test_no_artifacts_omits_source_map_even_under_hashed_asset_name(tmp_path):
     body = b'{"version":3,"sources":["private-source.ts"],"mappings":"AAAA"}'
     url = "https://example.com/app.js.MAP?version=1"
@@ -274,6 +307,23 @@ def test_oauth_links_are_redacted_and_excluded_from_identifiers():
     assert "statevalue123" not in encoded
     assert "private-ticket" not in encoded
     assert extracted["links"] == ["https://example.com/about"]
+
+
+def test_extract_page_resolves_relative_urls_against_first_safe_base():
+    extracted = extract_page(
+        '<base href="/docs/"><base href="/ignored/">'
+        '<a href="guide">Guide</a><img src="logo.png">',
+        "https://example.com/start")
+    assert extracted["links"] == ["https://example.com/docs/guide"]
+    assert extracted["assets"] == ["https://example.com/docs/logo.png"]
+
+
+@pytest.mark.parametrize("base", ["https://evil.example/docs/",
+                                    "/docs/?token=private", "javascript:alert(1)"])
+def test_extract_page_ignores_unsafe_base(base):
+    extracted = extract_page(f'<base href="{base}"><a href="guide">Guide</a>',
+                             "https://example.com/start")
+    assert extracted["links"] == ["https://example.com/guide"]
 
 
 def test_browser_request_guard_rejects_credentials():
@@ -1136,6 +1186,32 @@ async def test_capture_host_no_artifacts_excludes_linked_map_copy(tmp_path, asse
                for path in (store.root / "hosts/example.com/assets").glob("*.txt"))
     with zipfile.ZipFile(store.root / "bundle.zip") as archive:
         assert all(map_body.encode() not in archive.read(name) for name in archive.namelist())
+
+
+@pytest.mark.asyncio
+async def test_crawl_follows_safe_base_and_keeps_scope_guards(tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        if request.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /docs/blocked")
+        if request.url.path == "/start":
+            return httpx.Response(200, text=(
+                '<base href="/docs/"><a href="guide">Guide</a>'
+                '<a href="blocked">Blocked</a><a href="secret?token=x">Secret</a>'
+                '<img src="logo.png">'), headers={"content-type": "text/html"})
+        return httpx.Response(200, text="public", headers={"content-type": "text/html"})
+
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(handler)) as client:
+        crawl = await capture_host("https://example.com/start", client, store,
+                                   browser=False, max_pages=2)
+    assert [page["url"] for page in crawl["pages"]] == [
+        "https://example.com/start", "https://example.com/docs/guide"]
+    assert "https://example.com/docs/logo.png" in seen
+    assert not any("/docs/blocked" in url or "token=x" in url for url in seen)
 
 
 @pytest.mark.asyncio

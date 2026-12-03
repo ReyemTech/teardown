@@ -90,7 +90,8 @@ def _text_encoding(data: bytes, content_type: str) -> str | None:
     return match.group(1) if match else None
 
 
-def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = False) -> bool:
+def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = False,
+                    source_map: bool = False) -> bool:
     if (_SENSITIVE_BODY.search(data) or _QUOTED_CREDENTIAL.search(data)
             or _KNOWN_TOKENS.search(data) or _BEARER.search(data)
             or _URI_PASSWORD.search(data)):
@@ -101,14 +102,14 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
                       ("json", "javascript", "xml", "svg")))
     encoding = _text_encoding(data, content_type)
     if len(data) > 8_000_000:
-        return textual or nul_present or encoding is not None
+        return source_map or textual or nul_present or encoding is not None
     if nul_present and encoding is None:
         # An undeclared binary-looking body could be UTF-16 without a BOM.
         return True
     try:
         decoded = data.decode(encoding or "utf-8", errors="strict")
     except (LookupError, UnicodeError):
-        return textual or encoding is not None
+        return source_map or textual or encoding is not None
     if "\x00" in decoded:
         return True
     if _has_populated_credential_input(decoded):
@@ -119,8 +120,33 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
             or _URI_PASSWORD.search(normalized)):
         return True
     from .collectors.html_js import detect_secret_leaks
-    return any(leak.type not in {"ga_measurement_id", "stripe_pk"}
-               for leak in detect_secret_leaks(decoded, ""))
+
+    def secret_text(value: str) -> bool:
+        encoded = value.encode("utf-8")
+        return bool(_SENSITIVE_BODY.search(encoded) or _QUOTED_CREDENTIAL.search(encoded)
+                    or _KNOWN_TOKENS.search(encoded) or _BEARER.search(encoded)
+                    or _URI_PASSWORD.search(encoded)
+                    or any(leak.type not in {"ga_measurement_id", "stripe_pk"}
+                           for leak in detect_secret_leaks(value, "")))
+
+    if secret_text(decoded):
+        return True
+    if source_map or decoded.lstrip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(decoded)
+        except (ValueError, RecursionError):
+            return source_map
+        pending = [parsed]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+            elif isinstance(item, str) and secret_text(item):
+                return True
+    return False
 
 
 def timestamp_request(sha256_hex: str) -> bytes:
@@ -169,7 +195,8 @@ class EvidenceStore:
             self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
                                "raw_sha256": original_hash, "state": state})
             return None
-        if sanitize and contains_secret(data, text_hint=path.suffix.lower() in _TEXT_SUFFIXES):
+        if sanitize and contains_secret(data, text_hint=path.suffix.lower() in _TEXT_SUFFIXES,
+                                        source_map=source_map):
             self.omitted_count += 1
             self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
                                "raw_sha256": original_hash, "state": "omitted-sensitive"})
@@ -223,10 +250,13 @@ class EvidenceStore:
         if inspected_body is None and not encoded:
             inspected_body = raw_body
         content_type = clean_headers.get("content-type", "")
-        sensitive = ((not encoded and contains_secret(raw_body, content_type=content_type))
+        source_map = source_map_chain or _source_map_path(safe)
+        sensitive = ((not encoded and contains_secret(raw_body, content_type=content_type,
+                                                     source_map=source_map))
                      or (inspected_body is not None
-                         and contains_secret(inspected_body, content_type=content_type)))
-        oversized_map = (_source_map_path(safe)
+                         and contains_secret(inspected_body, content_type=content_type,
+                                             source_map=source_map)))
+        oversized_map = (source_map
                          and (len(raw_body) > MAX_ARTIFACT_BYTES
                               or (inspected_body is not None
                                   and len(inspected_body) > MAX_ARTIFACT_BYTES)))
