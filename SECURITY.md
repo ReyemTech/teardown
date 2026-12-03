@@ -21,6 +21,13 @@ proof of exploitability. Do not send us third-party credentials, raw source
 maps, or personal data from a target. Redact reproduction material and use a
 synthetic fixture whenever possible.
 
+Evidence bundles are private and may include public personal data. Keep the
+report directory access restricted and inspect the manifest before sharing.
+The archive omits bodies that match credential patterns and labels every
+omission. Screenshots, PDFs and MHTML are captured only when the rendered DOM
+passes the same conservative secret check. Sanitization can miss unfamiliar
+secret formats; do not treat a bundle as safe for public release without review.
+
 We will acknowledge a usable report, investigate its impact, and coordinate a
 fix and disclosure with the reporter. We cannot promise a fixed response or
 release deadline. Please avoid destructive testing, privacy violations, and

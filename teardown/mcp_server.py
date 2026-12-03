@@ -11,6 +11,9 @@ from .models import to_dict
 
 
 def create_server(*, history_enabled: bool = True, artifacts_enabled: bool = True,
+                  evidence_enabled: bool = True, evidence_max_mb: int = 100,
+                  evidence_depth: int = 1, evidence_tsa_request: bool = False,
+                  evidence_egress_ip: bool = False,
                   data_dir: str | None = None):
     try:
         from fastmcp import FastMCP
@@ -23,7 +26,12 @@ def create_server(*, history_enabled: bool = True, artifacts_enabled: bool = Tru
         context = HistoryStore(data_dir) if history_enabled else nullcontext(None)
         with context as history:
             return await run_scan(target, data_dir=data_dir, history=history,
-                                  save_artifacts=artifacts_enabled, **kwargs)
+                                  save_artifacts=artifacts_enabled,
+                                  save_evidence=evidence_enabled,
+                                  evidence_max_mb=evidence_max_mb,
+                                  evidence_depth=evidence_depth,
+                                  evidence_tsa_request=evidence_tsa_request,
+                                  evidence_egress_ip=evidence_egress_ip, **kwargs)
 
     @server.tool
     async def teardown_host(url: str) -> dict:
@@ -84,9 +92,22 @@ def main(argv: list[str] | None = None) -> None:
                         help="Do not save MCP scan results to SQLite history.")
     parser.add_argument("--no-artifacts", action="store_true",
                         help="Do not retain first-party bundles with exposed source maps.")
+    parser.add_argument("--no-evidence", action="store_true",
+                        help="Disable evidence bundle and Chromium capture.")
+    parser.add_argument("--evidence-max-mb", type=int, default=100)
+    parser.add_argument("--evidence-depth", type=int, default=1)
+    parser.add_argument("--evidence-tsa-request", action="store_true")
+    parser.add_argument("--evidence-egress-ip", action="store_true")
     args = parser.parse_args(argv)
+    if args.evidence_max_mb < 1 or not 0 <= args.evidence_depth <= 2:
+        parser.error("evidence max MB must be positive and depth must be 0–2")
     server = create_server(history_enabled=not args.no_history,
                            artifacts_enabled=not args.no_artifacts,
+                           evidence_enabled=not args.no_evidence,
+                           evidence_max_mb=args.evidence_max_mb,
+                           evidence_depth=args.evidence_depth,
+                           evidence_tsa_request=args.evidence_tsa_request,
+                           evidence_egress_ip=args.evidence_egress_ip,
                            data_dir=args.data_dir)
     if args.transport == "http":
         server.run(transport="http", host=args.host, port=args.port)

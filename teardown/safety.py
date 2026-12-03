@@ -12,6 +12,11 @@ _SENSITIVE = re.compile(
     r"token|secret|password|credential|session|signature|(?:^|[-_])sig(?:$|[-_]))",
     re.I,
 )
+_SENSITIVE_QUERY = re.compile(
+    r"(?:" + _SENSITIVE.pattern +
+    r"|^(?:code|state|ticket|assertion|samlresponse|samlart|nonce|otp|csrf|"
+    r"id_token|access_token|refresh_token|client_secret|session_state)$)", re.I,
+)
 _URL_IN_TEXT = re.compile(r"(?:https?|wss?)://[^\s<>\"'`)]+")
 _QUERY_VALUE_IN_TEXT = re.compile(r"([?&]([A-Za-z0-9_-]+)=)([^&#;\s<>\"'`),]+)")
 _EXTRACT = tldextract.TLDExtract(
@@ -30,6 +35,11 @@ def redact_key(value: str | None) -> str | None:
     return value[:8] + "…"
 
 
+def is_sensitive_name(name: str) -> bool:
+    """Whether a request or response field name suggests credentials."""
+    return bool(_SENSITIVE.search(name))
+
+
 def safe_url(url: str | None) -> str | None:
     """Remove URL credentials and sensitive query values before output."""
     if not url:
@@ -40,7 +50,7 @@ def safe_url(url: str | None) -> str | None:
         if parts.port:
             netloc += f":{parts.port}"
         query = urlencode([
-            (key, "[REDACTED]" if _SENSITIVE.search(key) else value)
+            (key, "[REDACTED]" if _SENSITIVE_QUERY.search(key) else value)
             for key, value in parse_qsl(parts.query, keep_blank_values=True)
         ])
         return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
@@ -76,7 +86,18 @@ def safe_text(value: str) -> str:
     value = _URL_IN_TEXT.sub(lambda match: safe_url(match.group()) or "", value)
     return _QUERY_VALUE_IN_TEXT.sub(
         lambda match: match.group(1) + "[REDACTED]"
-        if _SENSITIVE.search(match.group(2)) else match.group(), value)
+        if _SENSITIVE_QUERY.search(match.group(2)) else match.group(), value)
+
+
+def has_sensitive_query(url: str) -> bool:
+    """Whether a URL carries a credential-like query parameter."""
+    try:
+        parts = urlsplit(url)
+        values = parse_qsl(parts.query, keep_blank_values=True)
+        values += parse_qsl(parts.fragment, keep_blank_values=True)
+        return any(_SENSITIVE_QUERY.search(key) for key, _ in values)
+    except ValueError:
+        return True
 
 
 def in_scope(url: str, root_domain: str) -> bool:

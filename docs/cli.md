@@ -10,6 +10,8 @@ For a checkout, run `python -m pip install -e '.[mcp]'` in a virtual environment
 The `active-dns` extra remains available for compatibility, although DNS is a
 core dependency for network attribution; `--active-dns` still controls wordlist
 enumeration.
+Install the Chromium browser once with `python -m playwright install chromium`
+to enable the default visual evidence capture.
 
 ## Scan modes
 
@@ -22,6 +24,9 @@ teardown example.com --max-probes 40 --max-hosts 10
 teardown example.com -v                # per-host progress
 teardown example.com -vv               # module and probe progress
 teardown example.com --json-only       # JSON stdout, no report files
+teardown example.com --evidence-depth 2 --evidence-max-mb 200
+teardown example.com --evidence-egress-ip --evidence-tsa-request
+teardown example.com --no-evidence
 ```
 
 The default limits are 100 liveness probes, 25 live hosts torn down, 10
@@ -32,8 +37,8 @@ concurrent requests, and eight requests per second. `--max-probes 0` and
 
 Status and progress use stderr. `-q` suppresses status, `--no-color` disables
 styling, and `--json-only` keeps stdout machine-readable. An ordinary scan
-writes two report files; `--json-only` skips them but still saves SQLite history
-unless `--no-history` is set.
+writes two report files and an evidence bundle; `--json-only` skips report files
+but still saves SQLite history and the bundle unless disabled.
 
 ## Data locations and controls
 
@@ -41,7 +46,11 @@ unless `--no-history` is set.
 `~/.teardown`. `--out-dir DIR` changes only the report location. `--name NAME`
 sets the report basename. `--cache-dir DIR` changes the response cache location.
 Use `--no-cache`, `--no-history`, or `--no-artifacts` to disable each store for
-a scan. Local data is intended to be private to the user on Unix.
+a scan. `--no-evidence` disables the bundle. The default report directory is
+`reports/<domain>/<run-id>/`; `--out-dir` selects the directory directly.
+`--evidence-egress-ip` permits one lookup through api.ipify.org. The optional
+`--evidence-tsa-request` creates an RFC 3161 request for manual submission.
+Local data is intended to be private to the user on Unix.
 
 ## History and comparison
 

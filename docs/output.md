@@ -1,16 +1,19 @@
 # Output and local storage
 
 The machine output is a `ScanResult` with `schema_version` and one
-`HostTeardown` per scanned host. Schema 1.6 is defined by the dataclasses in
+`HostTeardown` per scanned host. Schema 1.7 is defined by the dataclasses in
 [`models.py`](../teardown/models.py). Consumers should check `schema_version`,
 use documented fields rather than parsing Markdown, and tolerate absent
 optional observations. Renaming or reshaping a field requires a schema bump.
 
 For each ordinary scan, Teardown writes a timestamped `*-teardown.json` and
-`*-teardown.md` under `~/.teardown/reports/<domain>/`. The Markdown report has
+`*-teardown.md` under `~/.teardown/reports/<domain>/<run-id>/`. The Markdown report has
 an observed-signal summary, per-host evidence, findings, a bounded full
 source-map appendix, and a mechanical task list. It does not make an overall
 security judgment. `--json-only` writes JSON to stdout instead of report files.
+Both modes save `evidence/bundle.zip` by default. Evidence paths in JSON are
+relative to `evidence.report_dir`; the bundle manifest records file hashes,
+raw transfer hashes and explicit omissions.
 
 ## History, cache, and artifacts
 
@@ -23,11 +26,13 @@ security judgment. `--json-only` writes JSON to stdout instead of report files.
   Artifact references in JSON include local paths and SHA-256 hashes. Embedded
   `sourcesContent` can include application logic and should be handled as
   sensitive material even after recognized credentials are redacted.
+- `reports/<domain>/<run-id>/evidence/` holds a bounded, private ZIP, WARC,
+  HTML, network snapshot and browser captures. See [evidence](evidence.md).
 
 The default data home is `~/.teardown`; override it with `--data-dir` or
 `TEARDOWN_HOME`. Report location can be changed separately with `--out-dir`.
 Disable the stores per scan with `--no-cache`, `--no-history`, and
-`--no-artifacts`. These settings also apply to MCP scans through its startup
+`--no-artifacts`, and `--no-evidence`. These settings also apply to MCP scans through its startup
 flags where supported.
 
 ## Sharing results

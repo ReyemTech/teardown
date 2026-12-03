@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import importlib.metadata
 import json
 import math
 from typing import Any
@@ -12,10 +13,85 @@ from urllib.parse import quote
 from .http_client import Fetcher
 from .hosting import detect_cname_providers
 from .models import DnsObservation, GeoIpInfo, HostTeardown, NetworkAddress, NetworkInfo
+from .models import to_dict
+from .http_client import USER_AGENT
+from .safety import registrable_domain
 
 MAX_ADDRESSES = 8
 MAX_CNAME_HOPS = 8
 RIPESTAT = "https://stat.ripe.net/data"
+
+
+async def evidence_network_snapshot(host: HostTeardown, fetcher: Fetcher,
+                                    *, egress_ip: bool = False,
+                                    include_ct: bool = False,
+                                    include_rdap: bool = True) -> dict[str, Any]:
+    """Capture observed network signals with explicit unavailable sources."""
+    records: dict[str, list[str]] = {}
+    resolver = getattr(fetcher, "resolve_evidence_dns", None)
+    if resolver is not None:
+        try:
+            records = await resolver(host.host)
+        except Exception as exc:
+            records = {"errors": [f"DNS snapshot: {type(exc).__name__}"]}
+    root = registrable_domain(host.host)
+    suffix = root.rsplit(".", 1)[-1]
+    rdap: dict[str, Any] = {"state": "not-collected-for-this-host" if not include_rdap
+                             else "unavailable: unsupported TLD"}
+    if include_rdap and suffix in {"com", "net"}:
+        response = await fetcher.get(f"https://rdap.verisign.com/{suffix}/v1/domain/{root}")
+        rdap = {"state": f"HTTP {response.status}" if response.status else response.error or "unavailable"}
+        if response.status == 200:
+            try:
+                payload = json.loads(response.text)
+                rdap = {"state": "observed", "ldhName": payload.get("ldhName"),
+                        "status": payload.get("status", [])[:10],
+                        "events": payload.get("events", [])[:10],
+                        "nameservers": [item.get("ldhName") for item in payload.get("nameservers", [])[:20]]}
+            except (ValueError, AttributeError, TypeError):
+                rdap = {"state": "invalid response"}
+    ct: dict[str, Any] = {"state": "not-collected-for-this-host"}
+    if include_ct:
+        ct = {}
+        urls = {
+            "crt.sh": f"https://crt.sh/?q=%25.{root}&output=json",
+            "CertSpotter": f"https://api.certspotter.com/v1/issuances?domain={root}&include_subdomains=true&expand=dns_names",
+        }
+        for source, url in urls.items():
+            response = await fetcher.get(url)
+            if response.status == 200:
+                try:
+                    items = json.loads(response.text)
+                    ct[source] = {"state": "observed", "count_in_response": len(items),
+                                  "sample": items[:20] if isinstance(items, list) else []}
+                except (ValueError, TypeError):
+                    ct[source] = {"state": "invalid response"}
+            else:
+                ct[source] = {"state": f"HTTP {response.status}" if response.status else response.error or "unavailable"}
+    public_ip: dict[str, str] = {"state": "disabled"}
+    if egress_ip:
+        response = await fetcher.get("https://api.ipify.org/?format=json")
+        try:
+            address = json.loads(response.text).get("ip") if response.status == 200 else None
+            if address and ipaddress.ip_address(address).is_global:
+                public_ip = {"state": "observed", "address": address,
+                             "source": "api.ipify.org"}
+            else:
+                public_ip = {"state": "unavailable"}
+        except (ValueError, TypeError, AttributeError):
+            public_ip = {"state": "invalid response"}
+    try:
+        version = importlib.metadata.version("tech-teardown")
+    except importlib.metadata.PackageNotFoundError:
+        version = "development"
+    return {"host": host.host, "dns_records": records,
+            "observed_network": to_dict(host.network),
+            "tls": host.http.tls,
+            "certificate_chain_state": ("verified-chain" if host.http.tls.get("verified_chain_pem")
+                                        else "leaf-only" if host.http.tls.get("leaf_pem")
+                                        else "unavailable"),
+            "rdap": rdap, "ct": ct, "egress_ip": public_ip,
+            "user_agent": USER_AGENT, "tool_version": version}
 
 
 async def resolve_dns(host: str, resolver: Any) -> DnsObservation:
