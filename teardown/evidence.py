@@ -10,13 +10,14 @@ import re
 import codecs
 import zipfile
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from .artifacts import MAX_ARTIFACT_BYTES
 from .models import EvidenceInfo
-from .safety import safe_headers, safe_url
+from .safety import is_sensitive_name, safe_headers, safe_url
 
 _SENSITIVE_BODY = re.compile(rb"(?i)(?:api[_-]?key|secret|token|password|authorization|bearer|private[_-]?key|session[_-]?id|code|state|ticket|assertion|samlresponse|nonce|csrf)\s*[=:]\s*[^\s,;<>]{4,}|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
 _QUOTED_CREDENTIAL = re.compile(
@@ -40,6 +41,37 @@ def _source_map_path(value: str) -> bool:
 
 _TEXT_SUFFIXES = {".css", ".html", ".htm", ".js", ".json", ".map", ".mhtml",
                   ".svg", ".txt", ".xml"}
+
+
+class _CredentialInputParser(HTMLParser):
+    """Screen populated credential inputs without retaining their values."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.found = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "input":
+            return
+        populated = any(key == "value" and bool(value) for key, value in attrs)
+        sensitive = any((key == "type" and (value or "").lower() == "password")
+                        or (key in {"name", "id"} and is_sensitive_name(value or ""))
+                        for key, value in attrs)
+        self.found |= populated and sensitive
+
+    handle_startendtag = handle_starttag
+
+
+def _has_populated_credential_input(text: str) -> bool:
+    if not re.search(r"<input\b", text, re.I):
+        return False
+    parser = _CredentialInputParser()
+    try:
+        parser.feed(text)
+        parser.close()
+    except (ValueError, AssertionError):
+        return True
+    return parser.found
 
 
 def _text_encoding(data: bytes, content_type: str) -> str | None:
@@ -75,6 +107,8 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
     except (LookupError, UnicodeError):
         return textual or encoding is not None
     if "\x00" in decoded:
+        return True
+    if _has_populated_credential_input(decoded):
         return True
     normalized = decoded.encode("utf-8")
     if (_SENSITIVE_BODY.search(normalized) or _QUOTED_CREDENTIAL.search(normalized)

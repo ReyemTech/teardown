@@ -16,6 +16,10 @@ _MAX_REDIRECTS = 10
 _MAX_RESOURCE_BYTES = 4_000_000
 _MAX_BROWSER_ARTIFACT_BYTES = 16_000_000
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_POPULATED_CREDENTIAL_INPUT = """() => Array.from(document.querySelectorAll('input')).some(input =>
+    input.value !== '' && (input.type.toLowerCase() === 'password' ||
+    /(?:cookie|authorization|auth|api[-_]?key|(?:^|[-_])key(?:$|[-_])|token|secret|password|credential|session|signature|(?:^|[-_])sig(?:$|[-_]))/i.test(input.name) ||
+    /(?:cookie|authorization|auth|api[-_]?key|(?:^|[-_])key(?:$|[-_])|token|secret|password|credential|session|signature|(?:^|[-_])sig(?:$|[-_]))/i.test(input.id)))"""
 
 
 def browser_request_allowed(url: str, method: str, headers: dict[str, str],
@@ -197,6 +201,10 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for incomplete capture: {host}")
                 await browser.close()
                 return
+            if await page.evaluate(_POPULATED_CREDENTIAL_INPUT):
+                store.errors.append(f"Browser artifacts omitted for populated credential input: {host}")
+                await browser.close()
+                return
             artifacts: list[tuple[str, bytes, bool, str | None]] = []
             staged_bytes = 0
 
@@ -229,10 +237,18 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 stage(f"{prefix}/page.pdf", await page.pdf(print_background=True),
                       sanitize=False, safety_note=visual_note)
                 await page.set_viewport_size({"width": 390, "height": 844})
+                if await page.evaluate(_POPULATED_CREDENTIAL_INPUT):
+                    store.errors.append(f"Browser artifacts omitted for populated credential input: {host}")
+                    await browser.close()
+                    return
                 stage(f"{prefix}/mobile.png", await page.screenshot(full_page=full_page),
                       sanitize=False, safety_note=visual_note)
             except OverflowError:
                 store.errors.append(f"Browser artifacts omitted for size cap: {host}")
+                await browser.close()
+                return
+            if await page.evaluate(_POPULATED_CREDENTIAL_INPUT):
+                store.errors.append(f"Browser artifacts omitted for populated credential input: {host}")
                 await browser.close()
                 return
             await browser.close()

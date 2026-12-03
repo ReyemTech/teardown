@@ -65,6 +65,47 @@ def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
         assert all(secret not in archive.read(name) for name in archive.namelist())
 
 
+@pytest.mark.parametrize("markup", [
+    '<input type="password" name="password" value="correct-horse-battery-staple">',
+    "<INPUT VALUE='correct-horse-battery-staple' TYPE='PASSWORD'>",
+    '<input value=correct-horse-battery-staple type=password>',
+    '<input value="correct-horse-battery-staple" name="login_password" type="text">',
+    '<input id="clientSecret" value="correct-horse-battery-staple">',
+    '<input type="password" value="correct&#45;horse&#45;battery&#45;staple">',
+])
+def test_populated_credential_input_is_omitted_from_evidence(tmp_path, markup):
+    secret = b"correct-horse-battery-staple"
+    body = ("<form>" + markup + "</form>").encode()
+    assert contains_secret(body)
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/", "GET", 200,
+                      {"content-type": "text/html"}, body)
+    assert store.save_bytes("server.html", body) is None
+    assert store.save_bytes("assets/page.html", body) is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert [item["state"] for item in store.files[:2]] == ["omitted-sensitive"] * 2
+    assert body not in (store.root / "responses.warc").read_bytes()
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(body not in archive.read(name) for name in archive.namelist())
+        assert all(secret not in archive.read(name) for name in archive.namelist())
+
+
+def test_empty_credential_inputs_remain_storable():
+    assert not contains_secret(b'<input type="password" value=""><input name="password">')
+
+
+def test_utf16_credential_input_is_omitted_after_decoding(tmp_path):
+    body = '<input value="private-value" type="password">'.encode("utf-16")
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/", "GET", 200,
+                      {"content-type": "text/html"}, body)
+    assert store.save_bytes("server.html", body) is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert body not in (store.root / "responses.warc").read_bytes()
+
+
 @pytest.mark.parametrize("encoding,content_type", [
     ("utf-16", "application/json"),
     ("utf-16-le", "application/json; charset=utf-16-le"),
@@ -413,8 +454,9 @@ async def test_browser_guard_allows_concurrent_bounded_fetches():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redirect_timing", [None, "navigation", "screenshot"])
+@pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late"])
 async def test_browser_context_guards_popup_first_request_before_navigation(
-        tmp_path, monkeypatch, redirect_timing):
+        tmp_path, monkeypatch, redirect_timing, rendered_password):
     store = EvidenceStore(tmp_path / "evidence")
     fetched = []
 
@@ -428,6 +470,8 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
     class Page:
         def __init__(self, context):
             self.context = context
+            self.mobile = False
+            self.late = False
 
         async def route(self, pattern, handler):
             pass
@@ -458,12 +502,22 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             pass
 
         async def content(self):
+            if rendered_password is True and redirect_timing is None:
+                raise AssertionError("sensitive browser page must not be captured")
             return "<h1>Public</h1>"
 
         async def evaluate(self, expression):
+            if "querySelectorAll('input')" in expression:
+                return (rendered_password is True
+                        or (rendered_password == "mobile" and self.mobile)
+                        or (rendered_password == "late" and self.late))
             return True
 
         async def screenshot(self, **kwargs):
+            if self.mobile and rendered_password == "mobile":
+                raise AssertionError("sensitive mobile page must not be captured")
+            if self.mobile and rendered_password == "late":
+                self.late = True
             if redirect_timing == "screenshot" and not getattr(self.context, "style_route", None):
                 style_request = _BrowserRequest("https://example.com/css/site.css")
                 style_route = _BrowserRoute([], self.context, style_request)
@@ -475,7 +529,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             return b"pdf"
 
         async def set_viewport_size(self, size):
-            pass
+            self.mobile = True
 
     class Context(_BrowserContext):
         def __init__(self):
@@ -521,11 +575,17 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
     assert context.popup_route is not None
     assert context.popup_route.aborted
     assert context.socket.closed
-    if redirect_timing is not None:
+    if redirect_timing == "navigation" or (redirect_timing == "screenshot" and rendered_password is not True):
         assert context.style_route.aborted
         assert fetched == ["https://example.com/", "https://example.com/css/site.css"]
         assert not list((store.root / "browser").glob("*"))
-        assert "Browser artifacts omitted for incomplete capture: example.com" in store.errors
+        reason = ("populated credential input" if rendered_password in {"mobile", "late"} and redirect_timing == "screenshot"
+                  else "incomplete capture")
+        assert f"Browser artifacts omitted for {reason}: example.com" in store.errors
+    elif rendered_password:
+        assert fetched == ["https://example.com/"]
+        assert not list((store.root / "browser").glob("*"))
+        assert "Browser artifacts omitted for populated credential input: example.com" in store.errors
     else:
         assert fetched == ["https://example.com/"]
         assert (store.root / "browser/rendered.html").exists()
