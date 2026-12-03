@@ -278,6 +278,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             browser = await playwright.chromium.launch(headless=True)
             context = await browser.new_context(user_agent=USER_AGENT,
                                                 service_workers="block", accept_downloads=False,
+                                                java_script_enabled=not visual_only,
                                                 viewport={"width": 1440, "height": 900})
             guard = BrowserRequestGuard(context, host, store,
                                         fetch_one=client.browser_fetch_one,

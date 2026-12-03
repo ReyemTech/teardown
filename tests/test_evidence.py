@@ -993,6 +993,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
 
     class Browser:
         async def new_context(self, **kwargs):
+            assert kwargs["java_script_enabled"] is not visual_only
             return context
 
         async def close(self):
@@ -1099,6 +1100,98 @@ async def test_blocked_sensitive_main_navigation_is_reported_as_withheld(tmp_pat
     assert store.visual_captures["example.com"]["state"] == "withheld-sensitive"
     assert "Browser artifacts omitted for sensitive resource: example.com" in store.errors
     assert not list((store.root / "browser").glob("*"))
+
+
+@pytest.mark.asyncio
+async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monkeypatch):
+    html = ('<h1>Public</h1><script nonce="public-nonce-123456" '
+            'data-csrf="public-csrf-123456">'
+            'const painted=atob("cHJpdmF0ZS12YWx1ZQ==");ctx.fillText(painted,10,10)'
+            '</script>')
+    assert contains_secret(html.encode(), content_type="text/html")
+    assert not contains_visual_secret(html.encode(), content_type="text/html")
+    store = EvidenceStore(tmp_path / "evidence")
+
+    class Client:
+        async def browser_fetch_one(self, method, url, **kwargs):
+            return _BrowserResponse(200, {"content-type": "text/html"}, html.encode())
+
+    class Page:
+        def __init__(self, context):
+            self.context = context
+            self.frames = [self]
+
+        async def goto(self, url, **kwargs):
+            route = _BrowserRoute([], self.context, _BrowserRequest(url, navigation=True))
+            await self.context.handler(route)
+            assert route.fulfilled and not route.aborted
+            if self.context.java_script_enabled:
+                self.context.canvas_script_executions += 1
+
+        async def wait_for_timeout(self, ms):
+            pass
+
+        async def evaluate(self, expression):
+            if "document.documentElement.outerHTML" in expression:
+                return html
+            if "querySelectorAll('*')" in expression:
+                return False
+            return True
+
+        async def screenshot(self, **kwargs):
+            return b"static screenshot"
+
+        async def pdf(self, **kwargs):
+            return b"static pdf"
+
+        async def set_viewport_size(self, size):
+            pass
+
+    class Context(_BrowserContext):
+        def __init__(self, java_script_enabled):
+            super().__init__()
+            self.java_script_enabled = java_script_enabled
+            self.canvas_script_executions = 0
+
+        async def route(self, pattern, handler):
+            self.handler = handler
+
+        async def route_web_socket(self, pattern, handler):
+            pass
+
+        async def new_page(self):
+            return Page(self)
+
+    class Browser:
+        async def new_context(self, **kwargs):
+            context = Context(kwargs.get("java_script_enabled", True))
+            contexts.append(context)
+            return context
+
+        async def close(self):
+            pass
+
+    class Playwright:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kwargs:
+                                   asyncio.sleep(0, result=Browser())))
+
+        async def __aexit__(self, *args):
+            pass
+
+    contexts = []
+    monkeypatch.setitem(sys.modules, "playwright.async_api",
+                        SimpleNamespace(async_playwright=lambda: Playwright()))
+    await capture_browser("https://example.com/", store, "browser", fetcher=Client(),
+                          visual_only=True)
+    assert len(contexts) == 1
+    assert contexts[0].java_script_enabled is False
+    assert contexts[0].canvas_script_executions == 0
+    assert (store.root / "browser/desktop.png").read_bytes() == b"static screenshot"
+    assert (store.root / "browser/mobile.png").read_bytes() == b"static screenshot"
+    assert (store.root / "browser/page.pdf").read_bytes() == b"static pdf"
+    assert not (store.root / "browser/rendered.html").exists()
+    assert not (store.root / "browser/page.mhtml").exists()
 
 
 @pytest.mark.asyncio
