@@ -59,7 +59,7 @@ _CSRF_META_NAME = re.compile(rb"\sname\s*=\s*(?:\"csrf-token\"|'csrf-token')", r
 _CONTENT_ATTRIBUTE = re.compile(rb"\scontent\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
 _JS_HIGH_RISK_ASSIGNMENT = re.compile(
     rb"(?i)(?:api[_-]?key|(?:client|private)[_-]?secret|secret|password|"
-    rb"authorization|bearer|private[_-]?key|session[_-]?id|credential)\s*[:=]\s*"
+    rb"authorization|bearer|private[_-]?key|session[_-]?id|credential|nonce)\s*[:=]\s*"
     rb"[^\s,;<>]{4,}"
 )
 # Screen long numeric-looking auth values without depending on JavaScript number grammar.
@@ -76,7 +76,7 @@ _JS_VISUAL_LITERAL = (
 _JS_VISUAL_GAP = rb"(?:\s|/\*(?:[^*]|\*(?!/))*\*/|//[^\r\n]*(?:\r\n|\r|\n))*"
 _JS_VISUAL_VALUE = _JS_VISUAL_GAP + rb"(?:\(" + _JS_VISUAL_GAP + rb")*" + _JS_VISUAL_LITERAL
 _JS_LITERAL_TOKEN = re.compile(
-    rb"(?i)(?:token|(?:access|refresh|id)[_-]?token|csrf|ticket|assertion|"
+    rb"(?i)(?:token|(?:access|refresh|id)[_-]?token|csrf|nonce|ticket|assertion|"
     rb"samlresponse)\s*[:=]" + _JS_VISUAL_VALUE
 )
 _JS_AUTH_FLOW_LITERAL = re.compile(

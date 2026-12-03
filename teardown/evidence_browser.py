@@ -303,7 +303,16 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 await browser.close()
                 return
             page = await context.new_page()
-            await page.goto(navigation_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            try:
+                await page.goto(navigation_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            except Exception:
+                # Aborting the main resource raises from goto before the usual
+                # post-navigation guard check can classify the omission.
+                if guard.sensitive_resource:
+                    store.errors.append(f"Browser artifacts omitted for sensitive resource: {host}")
+                    await browser.close()
+                    return
+                raise
             await page.wait_for_timeout(500)
             if guard.incomplete:
                 reason = "sensitive resource" if guard.sensitive_resource else "incomplete capture"

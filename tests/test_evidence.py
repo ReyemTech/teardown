@@ -110,8 +110,8 @@ def test_visual_screen_never_masks_credentials_inside_public_attributes(attribut
 
 
 @pytest.mark.parametrize("body,expected", [
-    (b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}', False),
-    (b'const userState="ready";trackingCode=nextCode;nonce="style_nonce"', False),
+    (b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}', True),
+    (b'const userState="ready";trackingCode=nextCode;nonce="style_nonce"', True),
     (b'token="actual-secret-value"', True),
     (b'const config={"token":"actual-secret-value"}', True),
     (b'api_key=realSecretValue', True),
@@ -206,6 +206,14 @@ def test_visual_js_screen_blocks_multiline_auth_templates(body):
     assert contains_visual_secret(body, content_type="application/javascript")
 
 
+@pytest.mark.parametrize("js", [
+    b'const nonce="private-value-123456";ctx.fillText(nonce,10,10)',
+    b'const nonce=/* generated */("private-value-123456");ctx.fillText(nonce,10,10)',
+])
+def test_visual_js_screen_blocks_nonce_before_canvas_renders_it(js):
+    assert contains_visual_secret(js, content_type="application/javascript")
+
+
 @pytest.mark.parametrize("body,content_type", [
     ('password="correct-horse-battery-staple"'.encode("utf-16"), "application/javascript"),
     ('token="actual-secret-value"'.encode("utf-16-le"),
@@ -218,7 +226,7 @@ def test_visual_js_screen_catches_utf16_credentials(body, content_type):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("content_type", ["application/javascript", "application/x-javascript"])
 async def test_visual_only_browser_guard_keeps_safe_js_out_of_archive(tmp_path, content_type):
-    js = b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}'
+    js = b'function f(){this.State=nextState;token=state.token;Code=someCode}'
     store = EvidenceStore(tmp_path / "evidence")
     store.record_http("https://example.com/app.js", "GET", 200,
                       {"content-type": "application/javascript"}, js)
@@ -235,6 +243,19 @@ async def test_visual_only_browser_guard_keeps_safe_js_out_of_archive(tmp_path, 
 @pytest.mark.asyncio
 async def test_visual_only_browser_guard_blocks_multiline_ticket_template(tmp_path):
     js = b'const ticket=`\nST-0123456789abcdefgh\n`;document.body.textContent=ticket'
+    store = EvidenceStore(tmp_path / "evidence")
+    context = _BrowserContext()
+    route = _BrowserRoute([_BrowserResponse(200, {"content-type": "application/javascript"}, js)],
+                          context, _BrowserRequest(url="https://example.com/app.js"))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, visual_only=True)
+    await guard.handle(route)
+    assert route.aborted and not route.fulfilled and guard.sensitive_resource
+
+
+@pytest.mark.asyncio
+async def test_visual_only_browser_guard_blocks_nonce_canvas_script(tmp_path):
+    js = b'const nonce="private-value-123456";ctx.fillText(nonce,10,10)'
     store = EvidenceStore(tmp_path / "evidence")
     context = _BrowserContext()
     route = _BrowserRoute([_BrowserResponse(200, {"content-type": "application/javascript"}, js)],
@@ -1019,6 +1040,65 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
         if visual_only:
             assert {item["path"] for item in store.files if item["state"] == "omitted-visual-only"} == {
                 "browser/rendered.html", "browser/page.mhtml"}
+
+
+@pytest.mark.asyncio
+async def test_blocked_sensitive_main_navigation_is_reported_as_withheld(tmp_path, monkeypatch):
+    store = EvidenceStore(tmp_path / "evidence")
+
+    class Client:
+        def __init__(self):
+            self.calls = 0
+
+        async def browser_fetch_one(self, method, url, **kwargs):
+            self.calls += 1
+            body = (b"<p>Public</p>" if self.calls == 1
+                    else b"<p>password=private-value-123456</p>")
+            return _BrowserResponse(200, {"content-type": "text/html"}, body)
+
+    class Page:
+        def __init__(self, context):
+            self.context = context
+
+        async def goto(self, url, **kwargs):
+            route = _BrowserRoute([], self.context, _BrowserRequest(url, navigation=True))
+            await self.context.handler(route)
+            assert route.aborted and not route.fulfilled
+            raise RuntimeError("navigation aborted")
+
+    class Context(_BrowserContext):
+        async def route(self, pattern, handler):
+            self.handler = handler
+
+        async def route_web_socket(self, pattern, handler):
+            pass
+
+        async def new_page(self):
+            return Page(self)
+
+    class Browser:
+        async def new_context(self, **kwargs):
+            return Context()
+
+        async def close(self):
+            pass
+
+    class Playwright:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kwargs:
+                                   asyncio.sleep(0, result=Browser())))
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(sys.modules, "playwright.async_api",
+                        SimpleNamespace(async_playwright=lambda: Playwright()))
+    await capture_browser("https://example.com/", store, "browser", fetcher=Client(),
+                          visual_only=True)
+    store.note_visual_capture("example.com", attempted=True, enabled=True)
+    assert store.visual_captures["example.com"]["state"] == "withheld-sensitive"
+    assert "Browser artifacts omitted for sensitive resource: example.com" in store.errors
+    assert not list((store.root / "browser").glob("*"))
 
 
 @pytest.mark.asyncio
