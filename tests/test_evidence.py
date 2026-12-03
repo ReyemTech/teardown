@@ -5,7 +5,6 @@ import asyncio
 import time
 import hashlib
 import gzip
-import os
 import sys
 from types import SimpleNamespace
 import zipfile
@@ -137,8 +136,10 @@ def test_store_budget_marks_omissions(tmp_path):
 
 def test_warc_survives_payload_budget_and_counts_omission_once(tmp_path):
     store = EvidenceStore(tmp_path / "evidence", max_bytes=1_000_000)
+    body = hashlib.shake_256(b"teardown-warc-budget-test").digest(950_000)
+    assert not contains_secret(body)
     store.record_http("https://example.com/", "GET", 200,
-                      {"content-type": "application/octet-stream"}, os.urandom(950_000))
+                      {"content-type": "application/octet-stream"}, body)
     info = store.finalize()
     assert (store.root / "responses.warc").exists()
     assert info.omitted_count == 1
