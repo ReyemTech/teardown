@@ -41,6 +41,9 @@ def _source_map_path(value: str) -> bool:
 
 _TEXT_SUFFIXES = {".css", ".html", ".htm", ".js", ".json", ".map", ".mhtml",
                   ".svg", ".txt", ".xml"}
+_MAX_JSON_INSPECTION_BYTES = 2_000_000
+_MAX_JSON_INSPECTION_NODES = 20_000
+_MAX_JSON_INSPECTION_CHARS = 1_000_000
 _CREDENTIAL_AUTOCOMPLETE = {"current-password", "new-password", "one-time-code"}
 
 
@@ -132,20 +135,29 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
     if secret_text(decoded):
         return True
     if source_map or decoded.lstrip().startswith(("{", "[")):
+        if len(data) > _MAX_JSON_INSPECTION_BYTES:
+            return True
         try:
             parsed = json.loads(decoded)
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError, MemoryError):
             return source_map
         pending = [parsed]
+        nodes = 0
+        characters = 0
         while pending:
             item = pending.pop()
+            nodes += 1
+            if nodes > _MAX_JSON_INSPECTION_NODES:
+                return True
             if isinstance(item, dict):
                 pending.extend(item.keys())
                 pending.extend(item.values())
             elif isinstance(item, list):
                 pending.extend(item)
-            elif isinstance(item, str) and secret_text(item):
-                return True
+            elif isinstance(item, str):
+                characters += len(item)
+                if characters > _MAX_JSON_INSPECTION_CHARS or secret_text(item):
+                    return True
     return False
 
 
@@ -251,15 +263,17 @@ class EvidenceStore:
             inspected_body = raw_body
         content_type = clean_headers.get("content-type", "")
         source_map = source_map_chain or _source_map_path(safe)
-        sensitive = ((not encoded and contains_secret(raw_body, content_type=content_type,
-                                                     source_map=source_map))
-                     or (inspected_body is not None
-                         and contains_secret(inspected_body, content_type=content_type,
-                                             source_map=source_map)))
         oversized_map = (source_map
                          and (len(raw_body) > MAX_ARTIFACT_BYTES
                               or (inspected_body is not None
                                   and len(inspected_body) > MAX_ARTIFACT_BYTES)))
+        sensitive = (not oversized_map and not encoded
+                     and contains_secret(raw_body, content_type=content_type,
+                                         source_map=source_map))
+        if (not oversized_map and not sensitive and inspected_body is not None
+                and (encoded or inspected_body != raw_body)):
+            sensitive = contains_secret(inspected_body, content_type=content_type,
+                                        source_map=source_map)
         state = ("omitted-sensitive" if sensitive else
                  "omitted-artifact-size" if oversized_map else
                  "omitted-truncated" if truncated else

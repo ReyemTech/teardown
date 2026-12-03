@@ -235,6 +235,38 @@ def test_malformed_source_map_fails_closed(tmp_path):
     assert store.responses[0]["body_state"] == "omitted-sensitive"
 
 
+def test_json_inspection_fails_closed_before_parsing_large_document(monkeypatch):
+    import teardown.evidence as evidence
+
+    def unexpected_parse(_):
+        raise AssertionError("oversized JSON was parsed")
+
+    monkeypatch.setattr(evidence.json, "loads", unexpected_parse)
+    assert contains_secret(b'{"data":"' + b"a" * 2_000_000 + b'"}')
+
+
+def test_json_inspection_fails_closed_on_many_nodes_or_decoded_characters():
+    assert contains_secret(json.dumps([0] * 25_000).encode())
+    assert contains_secret(json.dumps(["a" * 600_000, "b" * 600_000]).encode())
+
+
+def test_record_http_screens_same_unencoded_body_once(tmp_path, monkeypatch):
+    import teardown.evidence as evidence
+
+    original = evidence.contains_secret
+    inspected = []
+
+    def counting_screen(body, **kwargs):
+        inspected.append(body)
+        return original(body, **kwargs)
+
+    monkeypatch.setattr(evidence, "contains_secret", counting_screen)
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/data", "GET", 200,
+                      {"content-type": "application/json"}, b'{"ok":true}')
+    assert len(inspected) == 1
+
+
 def test_no_artifacts_omits_source_map_even_under_hashed_asset_name(tmp_path):
     body = b'{"version":3,"sources":["private-source.ts"],"mappings":"AAAA"}'
     url = "https://example.com/app.js.MAP?version=1"
@@ -324,6 +356,23 @@ def test_extract_page_ignores_unsafe_base(base):
     extracted = extract_page(f'<base href="{base}"><a href="guide">Guide</a>',
                              "https://example.com/start")
     assert extracted["links"] == ["https://example.com/guide"]
+
+
+def test_extract_page_first_empty_base_uses_document_url():
+    extracted = extract_page('<base href=""><base href="/docs/">'
+                             '<a href="child">Child</a>',
+                             "https://example.com/start")
+    assert extracted["links"] == ["https://example.com/child"]
+
+
+def test_extract_page_malformed_base_and_link_do_not_abort():
+    extracted = extract_page('<base href="http://[invalid">'
+                             '<a href="http://[invalid">Bad</a>'
+                             '<img src="http://[invalid">'
+                             '<a href="child">Child</a>',
+                             "https://example.com/start")
+    assert extracted["links"] == ["https://example.com/child"]
+    assert extracted["assets"] == []
 
 
 def test_browser_request_guard_rejects_credentials():
