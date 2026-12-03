@@ -15,6 +15,7 @@ _MAX_BROWSER_REQUESTS = 60
 _MAX_REDIRECTS = 10
 _MAX_RESOURCE_BYTES = 4_000_000
 _MAX_BROWSER_ARTIFACT_BYTES = 16_000_000
+_MAX_BROWSER_FRAMES = 16
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _POPULATED_CREDENTIAL_INPUT = r"""() => {
     const credentialName = /(?:cookie|authorization|auth|api[-_]?key|(?:^|[-_])key(?:$|[-_])|token|secret|password|credential|session|signature|(?:^|[-_])sig(?:$|[-_]))/i;
@@ -33,6 +34,20 @@ _POPULATED_CREDENTIAL_INPUT = r"""() => {
     }
     return false;
 }"""
+
+
+async def _has_populated_browser_input(page) -> bool:
+    """Inspect every frame; an unavailable frame makes visual capture unsafe."""
+    try:
+        frames = list(page.frames)
+        if not frames or len(frames) > _MAX_BROWSER_FRAMES:
+            return True
+        for frame in frames:
+            if await frame.evaluate(_POPULATED_CREDENTIAL_INPUT):
+                return True
+    except Exception:
+        return True
+    return False
 
 
 def browser_request_allowed(url: str, method: str, headers: dict[str, str],
@@ -214,7 +229,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for incomplete capture: {host}")
                 await browser.close()
                 return
-            if await page.evaluate(_POPULATED_CREDENTIAL_INPUT):
+            if await _has_populated_browser_input(page):
                 store.errors.append(f"Browser artifacts omitted for populated credential input: {host}")
                 await browser.close()
                 return
@@ -250,7 +265,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 stage(f"{prefix}/page.pdf", await page.pdf(print_background=True),
                       sanitize=False, safety_note=visual_note)
                 await page.set_viewport_size({"width": 390, "height": 844})
-                if await page.evaluate(_POPULATED_CREDENTIAL_INPUT):
+                if await _has_populated_browser_input(page):
                     store.errors.append(f"Browser artifacts omitted for populated credential input: {host}")
                     await browser.close()
                     return
@@ -260,7 +275,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for size cap: {host}")
                 await browser.close()
                 return
-            if await page.evaluate(_POPULATED_CREDENTIAL_INPUT):
+            if await _has_populated_browser_input(page):
                 store.errors.append(f"Browser artifacts omitted for populated credential input: {host}")
                 await browser.close()
                 return

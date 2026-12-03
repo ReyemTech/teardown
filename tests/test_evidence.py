@@ -15,7 +15,8 @@ import pytest
 from teardown.evidence import EvidenceStore, contains_secret, timestamp_request
 from teardown.evidence_capture import _allowed, capture_host
 from teardown.evidence_browser import (BrowserRequestGuard, browser_request_allowed,
-                                       capture_browser, resolve_browser_navigation)
+                                       capture_browser, resolve_browser_navigation,
+                                       _has_populated_browser_input)
 from teardown.evidence_extract import extract_page
 from teardown.diff import diff_results
 from teardown.http_client import HttpClient
@@ -457,7 +458,7 @@ async def test_browser_guard_allows_concurrent_bounded_fetches():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redirect_timing", [None, "navigation", "screenshot"])
-@pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late", "autocomplete", "shadow"])
+@pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late", "autocomplete", "shadow", "iframe"])
 async def test_browser_context_guards_popup_first_request_before_navigation(
         tmp_path, monkeypatch, redirect_timing, rendered_password):
     store = EvidenceStore(tmp_path / "evidence")
@@ -470,11 +471,17 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
                 return _BrowserResponse(302, {"location": "/styles/site.css"})
             return _BrowserResponse(200, {"content-type": "text/html"}, b"<h1>Public</h1>")
 
+    class Frame:
+        async def evaluate(self, expression):
+            return (rendered_password == "iframe" and "querySelectorAll('*')" in expression
+                    and "node.autocomplete" in expression and "shadowRoot" in expression)
+
     class Page:
         def __init__(self, context):
             self.context = context
             self.mobile = False
             self.late = False
+            self.frames = [self, Frame()]
 
         async def route(self, pattern, handler):
             pass
@@ -505,7 +512,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             pass
 
         async def content(self):
-            if rendered_password is True and redirect_timing is None:
+            if rendered_password in {True, "iframe"} and redirect_timing is None:
                 raise AssertionError("sensitive browser page must not be captured")
             return "<h1>Public</h1>"
 
@@ -596,6 +603,20 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
     else:
         assert fetched == ["https://example.com/"]
         assert (store.root / "browser/rendered.html").exists()
+
+
+@pytest.mark.asyncio
+async def test_browser_frame_screen_fails_closed_on_evaluation_error():
+    class Frame:
+        async def evaluate(self, expression):
+            raise RuntimeError("frame detached")
+
+    assert await _has_populated_browser_input(SimpleNamespace(frames=[Frame()]))
+
+
+@pytest.mark.asyncio
+async def test_browser_frame_screen_fails_closed_on_frame_cap():
+    assert await _has_populated_browser_input(SimpleNamespace(frames=[object()] * 17))
 
 
 @pytest.mark.asyncio
