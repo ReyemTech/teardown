@@ -62,9 +62,20 @@ _JS_HIGH_RISK_ASSIGNMENT = re.compile(
     rb"authorization|bearer|private[_-]?key|session[_-]?id|credential)\s*[:=]\s*"
     rb"[^\s,;<>]{4,}"
 )
+_JS_NUMERIC_LITERAL = (
+    rb"[+-]?(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F]){3,}n?|"
+    rb"0[bB][01](?:_?[01]){3,}n?|"
+    rb"0[oO][0-7](?:_?[0-7]){3,}n?|"
+    rb"[0-9](?:_?[0-9]){3,}(?:\.[0-9](?:_?[0-9])*)?"
+    rb"(?:[eE][+-]?[0-9](?:_?[0-9])*)?n?|"
+    rb"[0-9](?:_?[0-9]){0,2}\.[0-9](?:_?[0-9]){2,}"
+    rb"(?:[eE][+-]?[0-9](?:_?[0-9])*)?|"
+    rb"[0-9](?:_?[0-9])*[eE][+-]?[0-9](?:_?[0-9]){1,})"
+    rb"(?![A-Za-z0-9_$])"
+)
 _JS_VISUAL_LITERAL = (
     rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|`[^`\r\n]{4,}`|"
-    rb"[0-9]{4,}(?![A-Za-z0-9_$]))"
+    + _JS_NUMERIC_LITERAL + rb")"
 )
 _JS_LITERAL_TOKEN = re.compile(
     rb"(?i)(?:token|(?:access|refresh|id)[_-]?token|csrf|ticket|assertion|"
