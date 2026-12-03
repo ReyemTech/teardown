@@ -591,7 +591,7 @@ async def test_browser_guard_allows_concurrent_bounded_fetches():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redirect_timing", [None, "navigation", "screenshot"])
-@pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late", "autocomplete", "shadow", "iframe", "iframe_text", "iframe_late"])
+@pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late", "autocomplete", "shadow", "iframe", "iframe_text", "iframe_late", "iframe_shadow_text", "iframe_shadow_late"])
 async def test_browser_context_guards_popup_first_request_before_navigation(
         tmp_path, monkeypatch, redirect_timing, rendered_password):
     store = EvidenceStore(tmp_path / "evidence")
@@ -609,6 +609,10 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             if "document.documentElement.outerHTML" in expression:
                 if rendered_password == "iframe_text" or (rendered_password == "iframe_late" and page.late):
                     return '<p>{"password":"correct-horse-battery-staple"}</p>'
+                if ("shadowRoot.innerHTML" in expression
+                        and (rendered_password == "iframe_shadow_text"
+                             or (rendered_password == "iframe_shadow_late" and page.late))):
+                    return '<p>Public</p><pre>password: correct-horse-battery-staple</pre>'
                 return "<p>Public</p>"
             return (rendered_password == "iframe" and "querySelectorAll('*')" in expression
                     and "node.autocomplete" in expression and "shadowRoot" in expression)
@@ -673,7 +677,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
                 raise AssertionError("sensitive mobile page must not be captured")
             if self.mobile and rendered_password == "late":
                 self.late = True
-            if rendered_password == "iframe_late":
+            if rendered_password in {"iframe_late", "iframe_shadow_late"}:
                 self.late = True
             if redirect_timing == "screenshot" and not getattr(self.context, "style_route", None):
                 style_request = _BrowserRequest("https://example.com/css/site.css")
@@ -742,11 +746,13 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
         assert f"Browser artifacts omitted for {reason}: example.com" in store.errors
     elif rendered_password:
         expected = ["https://example.com/"]
-        if rendered_password == "iframe_late" and redirect_timing == "screenshot":
+        if rendered_password in {"iframe_late", "iframe_shadow_late"} and redirect_timing == "screenshot":
             expected.append("https://example.com/css/site.css")
         assert fetched == expected
         assert not list((store.root / "browser").glob("*"))
-        reason = "sensitive frame" if rendered_password in {"iframe_text", "iframe_late"} else "populated credential input"
+        reason = ("sensitive frame" if rendered_password in
+                  {"iframe_text", "iframe_late", "iframe_shadow_text", "iframe_shadow_late"}
+                  else "populated credential input")
         assert f"Browser artifacts omitted for {reason}: example.com" in store.errors
     else:
         assert fetched == ["https://example.com/"]
@@ -791,6 +797,20 @@ async def test_browser_response_secret_aborts_before_fulfill():
     route = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/html"},
                                            b'<p>{"password":"correct-horse-battery-staple"}</p>')],
                           context)
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=route.fetch)
+    await guard.handle(route)
+    assert route.aborted and route.fulfilled is None and guard.incomplete
+    assert "Chromium resource blocked: sensitive content" in store.errors
+
+
+@pytest.mark.asyncio
+async def test_browser_svg_secret_aborts_before_fulfill():
+    context = _BrowserContext()
+    route = _BrowserRoute([_BrowserResponse(200, {"content-type": "image/svg+xml"},
+                                           b'<svg><text>password: correct-horse-battery-staple</text></svg>')],
+                          context, _BrowserRequest(url="https://example.com/secret.svg"))
     store = EvidenceStore.__new__(EvidenceStore)
     store.errors = []
     guard = BrowserRequestGuard(context, "example.com", store, fetch_one=route.fetch)

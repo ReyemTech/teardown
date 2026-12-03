@@ -22,6 +22,28 @@ _BOUNDED_FRAME_HTML = r"""() => {
     const html = document.documentElement.outerHTML;
     return html.length <= 4000000 ? html : null;
 }"""
+_BOUNDED_FRAME_MARKUP = r"""() => {
+    const html = document.documentElement.outerHTML;
+    if (html.length > 4000000) return null;
+    const pieces = [html];
+    const roots = [document];
+    let characters = html.length;
+    let visited = 0;
+    while (roots.length) {
+        for (const node of roots.pop().querySelectorAll('*')) {
+            if (++visited > 20000) return null;
+            const shadowRoot = node.shadowRoot;
+            if (shadowRoot) {
+                const shadowMarkup = shadowRoot.innerHTML;
+                characters += shadowMarkup.length;
+                if (characters > 4000000) return null;
+                pieces.push(shadowMarkup);
+                roots.push(shadowRoot);
+            }
+        }
+    }
+    return pieces.join('\n');
+}"""
 _POPULATED_CREDENTIAL_INPUT = r"""() => {
     const credentialName = /(?:cookie|authorization|auth|api[-_]?key|(?:^|[-_])key(?:$|[-_])|token|secret|password|credential|session|signature|(?:^|[-_])sig(?:$|[-_]))/i;
     const credentialAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code)(?:\s|$)/i;
@@ -62,7 +84,7 @@ async def _unsafe_browser_frames(page) -> bool:
         if not frames or len(frames) > _MAX_BROWSER_FRAMES:
             return True
         for frame in frames:
-            html = await frame.evaluate(_BOUNDED_FRAME_HTML)
+            html = await frame.evaluate(_BOUNDED_FRAME_MARKUP)
             if not isinstance(html, str):
                 return True
             encoded = html.encode("utf-8")
@@ -174,7 +196,10 @@ class BrowserRequestGuard:
                 await route.abort()
                 return
             content_type = response_headers.get("content-type", "")
-            if (not content_type.lower().startswith(("image/", "font/", "audio/", "video/"))
+            mime = content_type.split(";", 1)[0].strip().lower()
+            binary_media = (mime.startswith(("image/", "font/", "audio/", "video/"))
+                            and mime != "image/svg+xml")
+            if (not binary_media
                     and contains_secret(response.body, content_type=content_type)):
                 self.incomplete = True
                 self.store.errors.append("Chromium resource blocked: sensitive content")
