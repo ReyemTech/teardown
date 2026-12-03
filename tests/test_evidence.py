@@ -158,9 +158,15 @@ def test_visual_js_screen_allows_minified_code_but_blocks_credentials(body, expe
     (b'const code=(\'authorization-code-value\')', True),
     (b'const code=(123456);document.body.textContent=code', True),
     (b'const token = ((0x123456))', True),
+    (b'const token=(/*comment*/"authorization-code-value")', True),
+    (b'const code=(// comment\n"authorization-code-value")', True),
+    (b'const ticket=/* before */(/* slash / inside */("ST-0123456789abcdefgh"))', True),
+    (b'const token=(/*comment*/123456)', True),
     (b'const code=(200||fallback)', False),
     (b'const token=((1&&nextToken))', False),
     (b'const code = (nextCode)', False),
+    (b'const code=(/*comment*/ nextCode)', False),
+    (b'const code=(// comment\n200||fallback)', False),
 ])
 def test_visual_js_screen_handles_parenthesized_auth_literals(body, expected):
     assert contains_visual_secret(body, content_type="application/javascript") is expected
