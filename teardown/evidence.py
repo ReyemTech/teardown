@@ -25,6 +25,7 @@ _QUOTED_CREDENTIAL = re.compile(
     rb"(?:[\"'][^\"']+[\"']|[^\s,;<>\"']{4,})"
 )
 _KNOWN_TOKENS = re.compile(rb"\b(?:sk_(?:live|test)_[A-Za-z0-9]{8,}|rk_(?:live|test)_[A-Za-z0-9]{8,}|phc_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b")
+_BEARER = re.compile(rb"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{8,}")
 _URI_PASSWORD = re.compile(rb"(?i)(?:\b[a-z][a-z0-9+.-]*:)?//[^\s/@<>\"'`]*:[^\s/@<>\"'`]+@")
 
 
@@ -38,7 +39,8 @@ def _source_map_path(value: str) -> bool:
 
 def contains_secret(data: bytes) -> bool:
     if (_SENSITIVE_BODY.search(data) or _QUOTED_CREDENTIAL.search(data)
-            or _KNOWN_TOKENS.search(data) or _URI_PASSWORD.search(data)):
+            or _KNOWN_TOKENS.search(data) or _BEARER.search(data)
+            or _URI_PASSWORD.search(data)):
         return True
     if len(data) > 8_000_000 or b"\x00" in data[:4096]:
         return False

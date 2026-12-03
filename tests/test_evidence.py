@@ -65,6 +65,22 @@ def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
         assert all(secret not in archive.read(name) for name in archive.namelist())
 
 
+def test_standalone_bearer_credential_is_omitted_from_all_evidence(tmp_path):
+    secret = b"Bearer abcdefghijklmnopqrstuvwxyz123456"
+    body = b'const authorization = "' + secret + b'";'
+    assert contains_secret(body)
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/app.js", "GET", 200,
+                      {"content-type": "application/javascript"}, body)
+    assert store.save_bytes("assets/app.js", body) is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert store.files[0]["state"] == "omitted-sensitive"
+    assert secret not in (store.root / "responses.warc").read_bytes()
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(secret not in archive.read(name) for name in archive.namelist())
+
+
 @pytest.mark.parametrize("body", [
     b'{"password": "correct-horse-battery-staple"}',
     b"{'api_key': 'long-secret-value'}",
@@ -274,26 +290,31 @@ async def test_browser_redirect_blocks_scope_and_cookies(location, cookie):
     assert len(route.fetched) == 1
     assert route.fetched[0]["url"] == "https://example.com/"
     assert store.errors
+    assert guard.incomplete
 
 
 @pytest.mark.asyncio
-async def test_browser_resource_redirect_is_resolved_inside_guard():
+@pytest.mark.parametrize("source,destination", [
+    ("https://example.com/css/site.css", "/styles/site.css"),
+    ("https://example.com/js/main.js", "/modules/main.js"),
+])
+async def test_browser_resource_redirect_marks_capture_incomplete(source, destination):
     context = _BrowserContext()
     route = _BrowserRoute([
-        _BrowserResponse(302, {"location": "/home"}),
-        _BrowserResponse(200, {"content-type": "text/html"}, b"<h1>Public</h1>"),
-    ], context)
+        _BrowserResponse(302, {"location": destination}),
+        _BrowserResponse(200, {"content-type": "text/css"}, b"body {}"),
+    ], context, _BrowserRequest(url=source))
     store = EvidenceStore.__new__(EvidenceStore)
     store.errors = []
     guard = BrowserRequestGuard(context, "example.com", store,
                                 fetch_one=route.fetch)
     await guard.handle(route)
-    assert not route.aborted
-    assert route.fulfilled["status"] == 200
-    assert route.fulfilled["body"] == b"<h1>Public</h1>"
-    assert [item["url"] for item in route.fetched] == [
-        "https://example.com/", "https://example.com/home"]
-    assert guard.requests == 2
+    assert route.aborted
+    assert route.fulfilled is None
+    assert [item["url"] for item in route.fetched] == [source]
+    assert guard.requests == 1
+    assert guard.incomplete
+    assert store.errors == ["Chromium subresource redirect blocked: effective URL unavailable"]
 
 
 @pytest.mark.asyncio
@@ -359,13 +380,17 @@ async def test_browser_guard_allows_concurrent_bounded_fetches():
 
 
 @pytest.mark.asyncio
-async def test_browser_context_guards_popup_first_request_before_navigation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("redirect_subresource", [False, True])
+async def test_browser_context_guards_popup_first_request_before_navigation(
+        tmp_path, monkeypatch, redirect_subresource):
     store = EvidenceStore(tmp_path / "evidence")
     fetched = []
 
     class Client:
         async def browser_fetch_one(self, method, url, **kwargs):
             fetched.append(url)
+            if url.endswith("/css/site.css"):
+                return _BrowserResponse(302, {"location": "/styles/site.css"})
             return _BrowserResponse(200, {"content-type": "text/html"}, b"<h1>Public</h1>")
 
     class Page:
@@ -381,6 +406,11 @@ async def test_browser_context_guards_popup_first_request_before_navigation(tmp_
             if self.context.handler is not None:
                 await self.context.handler(popup_route)
             self.context.popup_route = popup_route
+            if redirect_subresource:
+                style_request = _BrowserRequest("https://example.com/css/site.css")
+                style_route = _BrowserRoute([], self.context, style_request)
+                await self.context.handler(style_route)
+                self.context.style_route = style_route
 
         async def wait_for_timeout(self, ms):
             pass
@@ -437,7 +467,14 @@ async def test_browser_context_guards_popup_first_request_before_navigation(tmp_
     await capture_browser("https://example.com/", store, "browser", fetcher=Client())
     assert context.popup_route is not None
     assert context.popup_route.aborted
-    assert fetched == ["https://example.com/"]
+    if redirect_subresource:
+        assert context.style_route.aborted
+        assert fetched == ["https://example.com/", "https://example.com/css/site.css"]
+        assert not list((store.root / "browser").glob("*"))
+        assert "Browser artifacts omitted for incomplete capture: example.com" in store.errors
+    else:
+        assert fetched == ["https://example.com/"]
+        assert (store.root / "browser/rendered.html").exists()
 
 
 @pytest.mark.asyncio
@@ -767,6 +804,70 @@ async def test_capture_host_uses_redirect_destination_for_relative_references(tm
     identifiers = json.loads((store.root / identifiers_path).read_text())
     assert identifiers["source_url"] == "https://example.com/dir/home"
     assert identifiers["links"] == ["https://example.com/dir/child"]
+
+
+@pytest.mark.asyncio
+async def test_capture_host_never_sends_cookies_from_initial_or_crawl_hops(tmp_path):
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, request.headers.get("cookie")))
+        path = request.url.path
+        if path == "/":
+            return httpx.Response(200, text='<a href="/about">About</a>'
+                                  '<script src="/app.js"></script>',
+                                  headers={"content-type": "text/html",
+                                           "set-cookie": "initial=secret; Path=/"})
+        if path == "/robots.txt":
+            return httpx.Response(302, headers={"location": "/robots-final",
+                                                "set-cookie": "robots=secret; Path=/"})
+        if path == "/robots-final":
+            return httpx.Response(200, text="User-agent: *\nAllow: /",
+                                  headers={"content-type": "text/plain"})
+        if path == "/about":
+            return httpx.Response(200, text="<h1>About</h1>",
+                                  headers={"content-type": "text/html",
+                                           "set-cookie": "linked=secret; Path=/"})
+        if path == "/app.js":
+            return httpx.Response(302, headers={"location": "/assets/app.js",
+                                                "set-cookie": "asset=secret; Path=/"})
+        if path == "/assets/app.js":
+            return httpx.Response(200, text="console.log('public')",
+                                  headers={"content-type": "application/javascript"})
+        return httpx.Response(404)
+
+    store = EvidenceStore(tmp_path / "evidence")
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(handler)) as client:
+        initial = await client.get("https://example.com/")
+        await capture_host("https://example.com/", client, store,
+                           browser=False, initial_response=initial)
+    assert seen[0] == ("/", None)
+    assert {path for path, _ in seen} >= {
+        "/robots.txt", "/robots-final", "/about", "/app.js", "/assets/app.js"}
+    assert all(cookie is None for _, cookie in seen)
+    store.finalize()
+    assert b"Cookie:" not in (store.root / "responses.warc").read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_evidence", [False, True])
+async def test_evidence_http_requests_do_not_reuse_response_cookies(tmp_path, with_evidence):
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("cookie"))
+        if request.url.path == "/first":
+            return httpx.Response(200, text="public",
+                                  headers={"set-cookie": "session=private; Path=/"})
+        return httpx.Response(200, text="public")
+
+    store = EvidenceStore(tmp_path / "evidence") if with_evidence else None
+    async with HttpClient(root_domain="example.com", retries=0, evidence_sink=store,
+                          transport=httpx.MockTransport(handler)) as client:
+        await client.get("https://example.com/first")
+        await client.get("https://example.com/second", cookie_free=False)
+    assert seen == [None, None if with_evidence else "session=private"]
 
 
 @pytest.mark.asyncio

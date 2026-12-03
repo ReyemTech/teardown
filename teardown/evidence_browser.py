@@ -37,6 +37,7 @@ class BrowserRequestGuard:
         self.fetch_one = fetch_one
         self.requests = 0
         self.lock = asyncio.Lock()
+        self.incomplete = False
 
     async def handle(self, route) -> None:
         request = route.request
@@ -88,6 +89,8 @@ class BrowserRequestGuard:
                 await route.abort()
                 return
             if 300 <= response.status < 400:
+                if not is_navigation:
+                    self.incomplete = True
                 location = response_headers.get("location")
                 destination = urljoin(current_url, location) if location else ""
                 if (response.status not in _REDIRECT_STATUSES or not location
@@ -100,8 +103,11 @@ class BrowserRequestGuard:
                     self.store.errors.append("Chromium navigation changed after preflight")
                     await route.abort()
                     return
-                current_url = destination
-                continue
+                # Fulfilling the original route with the terminal body leaves
+                # Chromium resolving CSS and module imports against the wrong URL.
+                self.store.errors.append("Chromium subresource redirect blocked: effective URL unavailable")
+                await route.abort()
+                return
             clean_headers = {key: value for key, value in response.headers.items()
                              if key.lower() not in {"connection", "content-encoding",
                                                     "content-length", "transfer-encoding"}}
@@ -170,6 +176,10 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             page = await context.new_page()
             await page.goto(navigation_url, wait_until="domcontentloaded", timeout=timeout_ms)
             await page.wait_for_timeout(500)
+            if guard.incomplete:
+                store.errors.append(f"Browser artifacts omitted for incomplete capture: {host}")
+                await browser.close()
+                return
             dom = await page.content()
             encoded = dom.encode("utf-8")
             if contains_secret(encoded):

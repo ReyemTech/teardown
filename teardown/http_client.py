@@ -284,6 +284,8 @@ class HttpClient:
 
     async def request(self, method: str, url: str, **kwargs) -> FetchResponse:
         same_host_redirects = bool(kwargs.pop("same_host_redirects", False))
+        requested_cookie_free = bool(kwargs.pop("cookie_free", False))
+        cookie_free = self._evidence_sink is not None or requested_cookie_free
         requested_host = urlsplit(url).hostname
 
         def allowed(candidate: str, *, external: bool = False) -> bool:
@@ -328,7 +330,14 @@ class HttpClient:
                         if urlsplit(current).hostname == "stat.ripe.net":
                             await slots.enter_async_context(self._ripe_sem)
                         await self._rl.wait()
-                        async with self._client.stream(method, current, **kwargs) as resp:
+                        client = self._client
+                        if cookie_free:
+                            client = await slots.enter_async_context(httpx.AsyncClient(
+                                follow_redirects=False, timeout=self._timeout,
+                                headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate"},
+                                verify=True, transport=self._transport,
+                            ))
+                        async with client.stream(method, current, **kwargs) as resp:
                             body = bytearray()
                             truncated = False
                             if resp.is_closed:

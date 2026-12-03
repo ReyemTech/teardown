@@ -31,7 +31,8 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
     host = urlsplit(url).hostname or ""
     origin = f"{urlsplit(url).scheme}://{urlsplit(url).netloc}"
     robots_url = origin + "/robots.txt"
-    robots_response = await fetcher.get(robots_url, same_host_redirects=True)
+    robots_response = await fetcher.get(robots_url, same_host_redirects=True,
+                                        cookie_free=True)
     robots = None
     robots_state = (f"HTTP {robots_response.status}" if robots_response.status is not None
                     else robots_response.error or "unavailable")
@@ -57,7 +58,8 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
             continue
         seen.add(page_url)
         response = (initial_response if page_url == url and initial_response is not None
-                    else await fetcher.get(page_url, same_host_redirects=True))
+                    else await fetcher.get(page_url, same_host_redirects=True,
+                                           cookie_free=True))
         effective_url = response.final_url
         if (response.status != 200 or not _allowed(effective_url, host) or
                 "html" not in response.headers.get("content-type", "text/html")):
@@ -97,7 +99,8 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
             continue
         if store.used_bytes >= store.max_bytes:
             break
-        response = await fetcher.get(asset_url, same_host_redirects=True)
+        response = await fetcher.get(asset_url, same_host_redirects=True,
+                                     cookie_free=True)
         if response.status != 200 or not _allowed(response.final_url, host):
             continue
         if not store.include_source_maps and response.source_map_chain:
