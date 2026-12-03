@@ -365,8 +365,14 @@ class EvidenceStore:
         elif not attempted:
             state, reason = "omitted", "no eligible HTML page"
         else:
-            reason = issues[-1] if issues else "browser capture withheld"
-            if reason.startswith("Visual files removed to fit ZIP byte budget"):
+            if issues:
+                reason = issues[-1]
+            elif file_budget_omission:
+                reason = "visual files omitted by byte budget"
+            else:
+                reason = "browser capture withheld"
+            if (reason.startswith("Visual files removed to fit ZIP byte budget")
+                    or reason == "visual files omitted by byte budget"):
                 state = "omitted-budget"
             elif any(word in reason for word in ("sensitive", "credential")):
                 state = "withheld-sensitive"

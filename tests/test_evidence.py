@@ -98,6 +98,18 @@ def test_visual_capture_status_is_partial_when_another_page_hits_file_budget(tmp
     assert "budget" in store.visual_captures["example.com"]["reason"]
 
 
+def test_visual_capture_status_reports_budget_when_all_visual_files_are_omitted(tmp_path):
+    store = EvidenceStore(tmp_path / "evidence", max_bytes=1_000_000)
+    oversized = b"x" * (store.payload_limit + 1)
+    for name in ("desktop.png", "mobile.png", "page.pdf"):
+        assert store.save_bytes(f"hosts/example.com/pages/00-home/{name}", oversized,
+                                sanitize=False) is None
+    assert {item["state"] for item in store.files} == {"omitted-budget"}
+    store.note_visual_capture("example.com", attempted=True, enabled=True)
+    assert store.visual_captures["example.com"]["state"] == "omitted-budget"
+    assert "budget" in store.visual_captures["example.com"]["reason"]
+
+
 @pytest.mark.parametrize("attribute", ["nonce", "data-csrf"])
 @pytest.mark.parametrize("value", [
     '"password=real-secret-123456"',
