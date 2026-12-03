@@ -50,7 +50,9 @@ _MAX_ENTITY_INSPECTION_BYTES = 8_000_000
 _ENTITY_CANDIDATE = re.compile(r"&(?:\#[xX][0-9a-fA-F]+|\#[0-9]+|[a-zA-Z][a-zA-Z0-9]+);?")
 _CREDENTIAL_AUTOCOMPLETE = {"current-password", "new-password", "one-time-code"}
 _PUBLIC_VISUAL_TAG = re.compile(rb"<(?:script|style|meta)\b(?:\"[^\"]*\"|'[^']*'|[^'\">])*>", re.I | re.S)
-_PUBLIC_VISUAL_VALUE = rb"(?:\"[A-Za-z0-9_+./=-]{8,256}\"|'[A-Za-z0-9_+./=-]{8,256}'|[A-Za-z0-9_+./=-]{8,256})"
+_PUBLIC_VISUAL_B64 = rb"[A-Za-z0-9_+./-]{8,256}={0,2}"
+_PUBLIC_VISUAL_VALUE = (rb"(?:\"" + _PUBLIC_VISUAL_B64 + rb"\"|'" + _PUBLIC_VISUAL_B64
+                        + rb"'|" + _PUBLIC_VISUAL_B64 + rb"(?=[\s>]))")
 _NONCE_ATTRIBUTE = re.compile(rb"\snonce\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
 _CSRF_ATTRIBUTE = re.compile(rb"\sdata-csrf\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
 _CSRF_META_NAME = re.compile(rb"\sname\s*=\s*(?:\"csrf-token\"|'csrf-token')", re.I)
@@ -209,15 +211,22 @@ def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
     if "html" not in content_type.lower():
         return contains_secret(data, content_type=content_type)
 
+    def mask_attribute(match: re.Match[bytes], replacement: bytes) -> bytes:
+        value = match.group().split(b"=", 1)[1].strip().strip(b"\"'")
+        return match.group() if contains_secret(value) else replacement
+
     def mask_public_metadata(match: re.Match[bytes]) -> bytes:
         tag = match.group()
         name = tag[1:].split(None, 1)[0].split(b">", 1)[0].lower()
         if name in {b"script", b"style"}:
-            tag = _NONCE_ATTRIBUTE.sub(b' data-teardown-public="omitted"', tag)
+            tag = _NONCE_ATTRIBUTE.sub(lambda item: mask_attribute(
+                item, b' data-teardown-public="omitted"'), tag)
         if name == b"script":
-            tag = _CSRF_ATTRIBUTE.sub(b' data-teardown-public="omitted"', tag)
+            tag = _CSRF_ATTRIBUTE.sub(lambda item: mask_attribute(
+                item, b' data-teardown-public="omitted"'), tag)
         if name == b"meta" and _CSRF_META_NAME.search(tag):
-            tag = _CONTENT_ATTRIBUTE.sub(b' content="omitted"', tag)
+            tag = _CONTENT_ATTRIBUTE.sub(lambda item: mask_attribute(
+                item, b' content="omitted"'), tag)
         return tag
 
     screened = _PUBLIC_VISUAL_TAG.sub(mask_public_metadata, data)
@@ -267,21 +276,27 @@ class EvidenceStore:
         by_page: dict[str, set[str]] = {}
         for path in paths:
             by_page.setdefault(str(Path(path).parent), set()).add(Path(path).name)
+        issues = [error for error in self.errors
+                  if (error.endswith(f": {host}") and error.startswith("Browser artifacts omitted"))
+                  or error.startswith(f"Chromium capture failed for {host}:")
+                  or error.startswith(f"Playwright unavailable for {host}:")
+                  or error == f"Visual files removed to fit ZIP byte budget: {host}"]
         if not enabled:
             state, reason = "disabled", "browser capture disabled"
         elif any(names == visual_names for names in by_page.values()):
             state, reason = "saved", ""
         elif paths:
-            state, reason = "partial", "some visual files were withheld"
+            state = "partial"
+            reason = (f"Visual files removed to fit ZIP byte budget: {host}"
+                      if f"Visual files removed to fit ZIP byte budget: {host}" in issues
+                      else "some visual files were withheld")
         elif not attempted:
             state, reason = "omitted", "no eligible HTML page"
         else:
-            issues = [error for error in self.errors
-                      if (error.endswith(f": {host}") and error.startswith("Browser artifacts omitted"))
-                      or error.startswith(f"Chromium capture failed for {host}:")
-                      or error.startswith(f"Playwright unavailable for {host}:")]
             reason = issues[-1] if issues else "browser capture withheld"
-            if any(word in reason for word in ("sensitive", "credential")):
+            if reason.startswith("Visual files removed to fit ZIP byte budget"):
+                state = "omitted-budget"
+            elif any(word in reason for word in ("sensitive", "credential")):
                 state = "withheld-sensitive"
             elif "unavailable" in reason:
                 state = "unavailable"
@@ -329,6 +344,15 @@ class EvidenceStore:
                            "size": len(data), "state": "stored",
                            "safety_note": safety_note or "pattern-screened"})
         return name
+
+    def omit_file(self, name: str, *, source_url: str | None = None,
+                  state: str = "omitted-visual-only") -> None:
+        path = Path(name)
+        if path.is_absolute() or ".." in path.parts or not path.parts:
+            raise ValueError("unsafe evidence filename")
+        self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
+                           "state": state})
+        self.omitted_count += 1
 
     def record_http(self, url: str, method: str, status: int, headers: dict[str, str],
                     raw_body: bytes, *, truncated: bool = False,
@@ -477,9 +501,10 @@ class EvidenceStore:
                     response["body_state"] = "omitted-package-budget"
                     response["stored_sha256"] = None
                     response["stored_size"] = 0
-            else:
+            elif Path(item["path"]).name in {"desktop.png", "mobile.png", "page.pdf"}:
                 for host in self.visual_captures:
                     if item["path"].startswith(f"hosts/{host}/pages/"):
+                        self.errors.append(f"Visual files removed to fit ZIP byte budget: {host}")
                         self.note_visual_capture(host, attempted=True, enabled=True)
         manifest_path.write_bytes(manifest_bytes)
         os.chmod(manifest_path, 0o600)

@@ -4,7 +4,7 @@
 
 **Goal:** Capture safe screenshots and PDFs when anonymous page HTML contains public CSP nonce or CSRF metadata, while continuing to omit raw token-bearing HTML from the archive.
 
-**Architecture:** Archive screening remains strict. A separate visual screen permits only narrowly recognized nonce/CSRF markup through the in-memory browser route, then checks every frame, shadow root and populated credential input before saving visual files. An explicit status records whether visuals were saved or why they were withheld.
+**Architecture:** Archive screening remains strict. A separate visual screen permits only narrowly recognized nonce/CSRF markup through the in-memory browser route, then checks every frame, shadow root and populated credential input before saving visual files. In visual-only mode, rendered HTML and MHTML are always omitted. An explicit status records whether visuals were saved or why they were withheld.
 
 **Tech Stack:** Python 3.10+, httpx, Playwright Chromium, pytest.
 
@@ -35,7 +35,7 @@
 
 - [ ] Add tests showing token-bearing server HTML is omitted while browser capture is attempted, and public metadata can pass browser guards.
 - [ ] Run those tests and confirm the expected failures.
-- [ ] Implement visual-only browser routing and final rendered-frame screening. Save screenshot/PDF only after all checks pass; withhold raw rendered HTML and MHTML in visual-only mode.
+- [ ] Implement visual-only browser routing and final rendered-frame screening. Save screenshot/PDF only after all checks pass; always withhold rendered HTML and MHTML in visual-only mode.
 - [ ] Add tests proving a real password, iframe secret and non-HTML secret still block visual retention.
 - [ ] Run focused tests, then the complete offline suite.
 

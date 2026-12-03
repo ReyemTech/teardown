@@ -86,9 +86,11 @@ say they received a DOM screen only. Review screenshots and PDFs before sharing.
 The manifest and scan JSON also record `visual_captures` by host, including
 whether desktop/mobile screenshots and PDF were saved, withheld for sensitive
 content, or unavailable. A public CSP nonce or CSRF attribute can be ignored
-for the in-memory visual screen, but token-bearing raw HTML and MHTML still
-fail the archive screen and are omitted. The CLI summary and Markdown report
-show the resulting visual status and reason.
+for the in-memory visual screen, but the original HTML response remains omitted
+by the archive screen. In this visual-only mode, rendered HTML and MHTML are
+always omitted, including MIME-encoded copies; only screened screenshots and
+PDF can be retained. The CLI summary and Markdown report show the visual status
+and reason.
 
 To verify a bundle, compare the report's manifest hash with
 `shasum -a 256 manifest.json`, then compare each stored file with its manifest

@@ -5,6 +5,7 @@ import asyncio
 import time
 import hashlib
 import gzip
+import base64
 import sys
 from io import StringIO
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import zipfile
 import httpx
 import pytest
 
-from teardown.evidence import EvidenceStore, contains_secret, timestamp_request
+from teardown.evidence import EvidenceStore, contains_secret, contains_visual_secret, timestamp_request
 from teardown.evidence_capture import _allowed, capture_host
 from teardown.evidence_browser import (BrowserRequestGuard, browser_request_allowed,
                                        capture_browser, resolve_browser_navigation,
@@ -62,6 +63,26 @@ def test_visual_capture_status_distinguishes_sensitive_and_unavailable(tmp_path)
     store.errors.append("Chromium capture failed for other.example: RuntimeError")
     store.note_visual_capture("other.example", attempted=True, enabled=True)
     assert store.visual_captures["other.example"]["state"] == "failed"
+
+    store.errors.append("Browser artifacts omitted for WebSocket routing unavailable: offline.example")
+    store.note_visual_capture("offline.example", attempted=True, enabled=True)
+    assert store.visual_captures["offline.example"]["state"] == "unavailable"
+    assert "WebSocket routing unavailable" in store.visual_captures["offline.example"]["reason"]
+
+    store.errors.append("Visual files removed to fit ZIP byte budget: budget.example")
+    store.note_visual_capture("budget.example", attempted=True, enabled=True)
+    assert store.visual_captures["budget.example"]["state"] == "omitted-budget"
+
+
+@pytest.mark.parametrize("attribute", ["nonce", "data-csrf"])
+@pytest.mark.parametrize("value", [
+    '"password=real-secret-123456"',
+    'password=real-secret-123456',
+    '"sk_live_1234567890abcdef"',
+])
+def test_visual_screen_never_masks_credentials_inside_public_attributes(attribute, value):
+    markup = f'<script {attribute}={value}></script>'.encode()
+    assert contains_visual_secret(markup, content_type="text/html")
 
 
 def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
@@ -730,6 +751,8 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
 
         async def evaluate(self, expression):
             if "document.documentElement.outerHTML" in expression:
+                if visual_only and "shadowRoot.innerHTML" not in expression:
+                    return "<h1>Public</h1>"
                 return public_html if visual_only else "<h1>Public</h1>"
             if "querySelectorAll('*')" in expression:
                 return (rendered_password is True
@@ -780,7 +803,8 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             return Page(self)
 
         async def new_cdp_session(self, page):
-            data = public_html if visual_only else "mhtml"
+            # Encoded MIME parts can hide raw tokens from the archive screen.
+            data = base64.b64encode(public_html.encode()).decode() if visual_only else "mhtml"
             return SimpleNamespace(send=lambda *args: asyncio.sleep(0, result={"data": data}))
 
     context = Context()
@@ -832,6 +856,9 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
         assert (store.root / "browser/page.pdf").exists()
         assert (store.root / "browser/rendered.html").exists() is not visual_only
         assert (store.root / "browser/page.mhtml").exists() is not visual_only
+        if visual_only:
+            assert {item["path"] for item in store.files if item["state"] == "omitted-visual-only"} == {
+                "browser/rendered.html", "browser/page.mhtml"}
 
 
 @pytest.mark.asyncio

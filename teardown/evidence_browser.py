@@ -258,6 +258,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
         return
     if not host or not browser_request_allowed(url, "GET", {}, host):
         store.errors.append("Chromium navigation blocked: unsafe URL")
+        store.errors.append(f"Browser artifacts omitted for unsafe navigation: {host}")
         return
     client = fetcher or HttpClient(root_domain=host, retries=0)
     created_client = fetcher is None
@@ -267,6 +268,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
         navigation_url = await resolve_browser_navigation(
             url, host, store, client.browser_fetch_one)
         if navigation_url is None:
+            store.errors.append(f"Browser artifacts omitted for navigation preflight: {host}")
             return
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
@@ -282,6 +284,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             route_web_socket = getattr(context, "route_web_socket", None)
             if route_web_socket is None:
                 store.errors.append("Chromium capture omitted: WebSocket routing unavailable")
+                store.errors.append(f"Browser artifacts omitted for WebSocket routing unavailable: {host}")
                 await browser.close()
                 return
 
@@ -292,6 +295,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 await route_web_socket(re.compile(r"^wss?://", re.I), block_web_socket)
             except Exception:
                 store.errors.append("Chromium capture omitted: WebSocket routing failed")
+                store.errors.append(f"Browser artifacts omitted for WebSocket routing failed: {host}")
                 await browser.close()
                 return
             page = await context.new_page()
@@ -332,10 +336,11 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 await browser.close()
                 return
             try:
-                stage(f"{prefix}/rendered.html", encoded)
-                cdp = await context.new_cdp_session(page)
-                mhtml = await cdp.send("Page.captureSnapshot", {"format": "mhtml"})
-                stage(f"{prefix}/page.mhtml", mhtml["data"].encode())
+                if not visual_only:
+                    stage(f"{prefix}/rendered.html", encoded)
+                    cdp = await context.new_cdp_session(page)
+                    mhtml = await cdp.send("Page.captureSnapshot", {"format": "mhtml"})
+                    stage(f"{prefix}/page.mhtml", mhtml["data"].encode())
                 full_page = await page.evaluate("document.documentElement.scrollHeight < 15000")
                 if not full_page:
                     store.errors.append(f"Screenshot height capped for {host}")
@@ -369,6 +374,9 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             for name, data, sanitize, safety_note in artifacts:
                 store.save_bytes(name, data, source_url=navigation_url,
                                  sanitize=sanitize, safety_note=safety_note)
+            if visual_only:
+                store.omit_file(f"{prefix}/rendered.html", source_url=navigation_url)
+                store.omit_file(f"{prefix}/page.mhtml", source_url=navigation_url)
     except Exception as exc:  # browser runtime and navigation failures are partial evidence
         store.errors.append(f"Chromium capture failed for {host}: {type(exc).__name__}")
     finally:

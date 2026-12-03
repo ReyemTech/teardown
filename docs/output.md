@@ -16,8 +16,8 @@ relative to `evidence.report_dir`; the bundle manifest records file hashes,
 raw transfer hashes and explicit omissions.
 `evidence.visual_captures` records per-host visual capture state, retained file
 count, and a reason when capture was withheld or unavailable. Public CSP nonce
-and CSRF metadata can be screened in memory for screenshots and PDF while raw
-HTML and MHTML containing those values remain excluded from the archive.
+and CSRF metadata can be screened in memory for screenshots and PDF while the
+original HTML response, rendered HTML and MHTML remain excluded from the archive.
 
 ## History, cache, and artifacts
 
