@@ -133,74 +133,67 @@ class BrowserRequestGuard:
 
     async def handle(self, route) -> None:
         request = route.request
+        current_url = request.url
+        method = request.method
+        is_navigation = getattr(request, "is_navigation_request", lambda: False)()
+
+        async def block(reason: str) -> None:
+            if not is_navigation and urlsplit(current_url).hostname == self.host:
+                self.incomplete = True
+            self.store.errors.append(reason)
+            await route.abort()
+
         try:
             headers = await request.all_headers()
         except Exception:
-            self.store.errors.append("Chromium request blocked: headers unavailable")
-            await route.abort()
+            await block("Chromium request blocked: headers unavailable")
             return
         # Host, Cookie and transfer headers are owned by the transport. They
         # must be recalculated for each explicit redirect hop.
         fetch_headers = {key: value for key, value in headers.items()
                          if key.lower() not in {"host", "cookie", "content-length"}}
         if getattr(request, "redirected_from", None) is not None:
-            self.store.errors.append("Chromium request blocked: browser redirect")
-            await route.abort()
+            await block("Chromium request blocked: browser redirect")
             return
-        current_url = request.url
-        method = request.method
-        is_navigation = getattr(request, "is_navigation_request", lambda: False)()
         for hop in range(_MAX_REDIRECTS + 1):
             try:
                 cookies_present = bool(await self.context.cookies(current_url))
             except Exception:
-                self.store.errors.append("Chromium request blocked: cookies unavailable")
-                await route.abort()
+                await block("Chromium request blocked: cookies unavailable")
                 return
             if not browser_request_allowed(current_url, method, headers, self.host,
                                            cookies_present=cookies_present):
-                if not is_navigation and urlsplit(current_url).hostname == self.host:
-                    self.incomplete = True
-                self.store.errors.append("Chromium request blocked: credential, scope, or method")
-                await route.abort()
+                await block("Chromium request blocked: credential, scope, or method")
                 return
             async with self.lock:
                 if self.requests >= _MAX_BROWSER_REQUESTS:
-                    self.store.errors.append("Chromium request blocked: request cap")
-                    await route.abort()
+                    await block("Chromium request blocked: request cap")
                     return
                 self.requests += 1
             response = await self.fetch_one(
                 method, current_url, expected_host=self.host,
                 headers=fetch_headers, max_bytes=_MAX_RESOURCE_BYTES)
             if response.status is None:
-                self.store.errors.append("Chromium request blocked: fetch failed")
-                await route.abort()
+                await block("Chromium request blocked: fetch failed")
                 return
             response_headers = {key.lower(): value for key, value in response.headers.items()}
             if response.truncated or len(response.body) > _MAX_RESOURCE_BYTES:
-                self.store.errors.append("Chromium resource blocked: size cap")
-                await route.abort()
+                await block("Chromium resource blocked: size cap")
                 return
             if 300 <= response.status < 400:
-                if not is_navigation:
-                    self.incomplete = True
                 location = response_headers.get("location")
                 destination = urljoin(current_url, location) if location else ""
                 if (response.status not in _REDIRECT_STATUSES or not location
                         or response_headers.get("set-cookie") or hop >= _MAX_REDIRECTS
                         or not browser_request_allowed(destination, method, {}, self.host)):
-                    self.store.errors.append("Chromium redirect blocked: unsafe redirect")
-                    await route.abort()
+                    await block("Chromium redirect blocked: unsafe redirect")
                     return
                 if is_navigation:
-                    self.store.errors.append("Chromium navigation changed after preflight")
-                    await route.abort()
+                    await block("Chromium navigation changed after preflight")
                     return
                 # Fulfilling the original route with the terminal body leaves
                 # Chromium resolving CSS and module imports against the wrong URL.
-                self.store.errors.append("Chromium subresource redirect blocked: effective URL unavailable")
-                await route.abort()
+                await block("Chromium subresource redirect blocked: effective URL unavailable")
                 return
             content_type = response_headers.get("content-type", "")
             mime = content_type.split(";", 1)[0].strip().lower()
@@ -213,15 +206,13 @@ class BrowserRequestGuard:
             if not binary_media and sensitive:
                 self.incomplete = True
                 self.sensitive_resource = True
-                self.store.errors.append("Chromium resource blocked: sensitive content")
-                await route.abort()
+                await block("Chromium resource blocked: sensitive content")
                 return
             body = (mask_public_visual_metadata(response.body)
                     if self.visual_only and mime == "text/html" else response.body)
             if len(body) > _MAX_RESOURCE_BYTES:
                 self.incomplete = True
-                self.store.errors.append("Chromium resource blocked: size cap")
-                await route.abort()
+                await block("Chromium resource blocked: size cap")
                 return
             clean_headers = {key: value for key, value in response.headers.items()
                              if key.lower() not in {"connection", "content-encoding",

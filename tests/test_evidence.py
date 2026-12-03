@@ -1318,6 +1318,43 @@ async def test_browser_blocked_same_host_asset_marks_capture_incomplete():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure,error", [
+    ("headers", "Chromium request blocked: headers unavailable"),
+    ("redirect", "Chromium request blocked: browser redirect"),
+    ("cookies", "Chromium request blocked: cookies unavailable"),
+    ("request_cap", "Chromium request blocked: request cap"),
+    ("fetch", "Chromium request blocked: fetch failed"),
+    ("size", "Chromium resource blocked: size cap"),
+])
+async def test_browser_failed_same_host_asset_marks_capture_incomplete(failure, error):
+    class HeaderlessRequest(_BrowserRequest):
+        async def all_headers(self):
+            raise RuntimeError("headers unavailable")
+
+    class CookielessContext(_BrowserContext):
+        async def cookies(self, url):
+            raise RuntimeError("cookies unavailable")
+
+    context = CookielessContext() if failure == "cookies" else _BrowserContext()
+    request = (HeaderlessRequest(url="https://example.com/app.css") if failure == "headers"
+               else _BrowserRequest(url="https://example.com/app.css",
+                                    redirected_from=object() if failure == "redirect" else None))
+    response = (_BrowserResponse(None) if failure == "fetch" else
+                _BrowserResponse(200, {"content-length": "4000001"}) if failure == "size" else
+                _BrowserResponse(200, {"content-type": "text/css"}, b"body{}"))
+    asset = _BrowserRoute([response], context, request)
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=asset.fetch)
+    if failure == "request_cap":
+        guard.requests = 60
+    await guard.handle(asset)
+    assert asset.aborted and asset.fulfilled is None
+    assert guard.incomplete
+    assert store.errors == [error]
+
+
+@pytest.mark.asyncio
 async def test_browser_blocked_off_host_asset_keeps_capture_eligible():
     context = _BrowserContext()
     store = EvidenceStore.__new__(EvidenceStore)
@@ -1424,6 +1461,7 @@ async def test_browser_resource_limit_aborts_before_fulfill(headers, body):
     await guard.handle(route)
     assert route.aborted
     assert route.fulfilled is None
+    assert guard.incomplete
     assert store.errors == ["Chromium resource blocked: size cap"]
 
 
