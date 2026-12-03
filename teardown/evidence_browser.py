@@ -16,7 +16,12 @@ _MAX_REDIRECTS = 10
 _MAX_RESOURCE_BYTES = 4_000_000
 _MAX_BROWSER_ARTIFACT_BYTES = 16_000_000
 _MAX_BROWSER_FRAMES = 16
+_MAX_FRAME_HTML_BYTES = 4_000_000
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+_BOUNDED_FRAME_HTML = r"""() => {
+    const html = document.documentElement.outerHTML;
+    return html.length <= 4000000 ? html : null;
+}"""
 _POPULATED_CREDENTIAL_INPUT = r"""() => {
     const credentialName = /(?:cookie|authorization|auth|api[-_]?key|(?:^|[-_])key(?:$|[-_])|token|secret|password|credential|session|signature|(?:^|[-_])sig(?:$|[-_]))/i;
     const credentialAutocomplete = /(?:^|\s)(?:current-password|new-password|one-time-code)(?:\s|$)/i;
@@ -48,6 +53,32 @@ async def _has_populated_browser_input(page) -> bool:
     except Exception:
         return True
     return False
+
+
+async def _unsafe_browser_frames(page) -> bool:
+    """Inspect bounded rendered markup in every frame, including ordinary text."""
+    try:
+        frames = list(page.frames)
+        if not frames or len(frames) > _MAX_BROWSER_FRAMES:
+            return True
+        for frame in frames:
+            html = await frame.evaluate(_BOUNDED_FRAME_HTML)
+            if not isinstance(html, str):
+                return True
+            encoded = html.encode("utf-8")
+            if len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True):
+                return True
+    except Exception:
+        return True
+    return False
+
+
+async def _browser_screen_reason(page) -> str | None:
+    if await _has_populated_browser_input(page):
+        return "populated credential input"
+    if await _unsafe_browser_frames(page):
+        return "sensitive frame"
+    return None
 
 
 def browser_request_allowed(url: str, method: str, headers: dict[str, str],
@@ -142,6 +173,13 @@ class BrowserRequestGuard:
                 self.store.errors.append("Chromium subresource redirect blocked: effective URL unavailable")
                 await route.abort()
                 return
+            content_type = response_headers.get("content-type", "")
+            if (not content_type.lower().startswith(("image/", "font/", "audio/", "video/"))
+                    and contains_secret(response.body, content_type=content_type)):
+                self.incomplete = True
+                self.store.errors.append("Chromium resource blocked: sensitive content")
+                await route.abort()
+                return
             clean_headers = {key: value for key, value in response.headers.items()
                              if key.lower() not in {"connection", "content-encoding",
                                                     "content-length", "transfer-encoding"}}
@@ -229,8 +267,9 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for incomplete capture: {host}")
                 await browser.close()
                 return
-            if await _has_populated_browser_input(page):
-                store.errors.append(f"Browser artifacts omitted for populated credential input: {host}")
+            screen_reason = await _browser_screen_reason(page)
+            if screen_reason:
+                store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                 await browser.close()
                 return
             artifacts: list[tuple[str, bytes, bool, str | None]] = []
@@ -245,9 +284,13 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                     raise OverflowError("browser artifact budget exceeded")
                 artifacts.append((name, data, sanitize, safety_note))
 
-            dom = await page.content()
+            dom = await page.evaluate(_BOUNDED_FRAME_HTML)
+            if not isinstance(dom, str):
+                store.errors.append(f"Browser artifacts omitted for sensitive frame: {host}")
+                await browser.close()
+                return
             encoded = dom.encode("utf-8")
-            if contains_secret(encoded):
+            if len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True):
                 store.errors.append(f"Browser artifacts omitted for sensitive DOM: {host}")
                 await browser.close()
                 return
@@ -265,8 +308,9 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 stage(f"{prefix}/page.pdf", await page.pdf(print_background=True),
                       sanitize=False, safety_note=visual_note)
                 await page.set_viewport_size({"width": 390, "height": 844})
-                if await _has_populated_browser_input(page):
-                    store.errors.append(f"Browser artifacts omitted for populated credential input: {host}")
+                screen_reason = await _browser_screen_reason(page)
+                if screen_reason:
+                    store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                     await browser.close()
                     return
                 stage(f"{prefix}/mobile.png", await page.screenshot(full_page=full_page),
@@ -275,8 +319,9 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for size cap: {host}")
                 await browser.close()
                 return
-            if await _has_populated_browser_input(page):
-                store.errors.append(f"Browser artifacts omitted for populated credential input: {host}")
+            screen_reason = await _browser_screen_reason(page)
+            if screen_reason:
+                store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                 await browser.close()
                 return
             await browser.close()

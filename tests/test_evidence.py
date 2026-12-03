@@ -16,7 +16,7 @@ from teardown.evidence import EvidenceStore, contains_secret, timestamp_request
 from teardown.evidence_capture import _allowed, capture_host
 from teardown.evidence_browser import (BrowserRequestGuard, browser_request_allowed,
                                        capture_browser, resolve_browser_navigation,
-                                       _has_populated_browser_input)
+                                       _has_populated_browser_input, _unsafe_browser_frames)
 from teardown.evidence_extract import extract_page
 from teardown.diff import diff_results
 from teardown.http_client import HttpClient
@@ -591,7 +591,7 @@ async def test_browser_guard_allows_concurrent_bounded_fetches():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redirect_timing", [None, "navigation", "screenshot"])
-@pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late", "autocomplete", "shadow", "iframe"])
+@pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late", "autocomplete", "shadow", "iframe", "iframe_text", "iframe_late"])
 async def test_browser_context_guards_popup_first_request_before_navigation(
         tmp_path, monkeypatch, redirect_timing, rendered_password):
     store = EvidenceStore(tmp_path / "evidence")
@@ -606,6 +606,10 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
 
     class Frame:
         async def evaluate(self, expression):
+            if "document.documentElement.outerHTML" in expression:
+                if rendered_password == "iframe_text" or (rendered_password == "iframe_late" and page.late):
+                    return '<p>{"password":"correct-horse-battery-staple"}</p>'
+                return "<p>Public</p>"
             return (rendered_password == "iframe" and "querySelectorAll('*')" in expression
                     and "node.autocomplete" in expression and "shadowRoot" in expression)
 
@@ -615,6 +619,8 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             self.mobile = False
             self.late = False
             self.frames = [self, Frame()]
+            nonlocal page
+            page = self
 
         async def route(self, pattern, handler):
             pass
@@ -650,6 +656,8 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             return "<h1>Public</h1>"
 
         async def evaluate(self, expression):
+            if "document.documentElement.outerHTML" in expression:
+                return "<h1>Public</h1>"
             if "querySelectorAll('*')" in expression:
                 return (rendered_password is True
                         or (rendered_password == "mobile" and self.mobile)
@@ -664,6 +672,8 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             if self.mobile and rendered_password == "mobile":
                 raise AssertionError("sensitive mobile page must not be captured")
             if self.mobile and rendered_password == "late":
+                self.late = True
+            if rendered_password == "iframe_late":
                 self.late = True
             if redirect_timing == "screenshot" and not getattr(self.context, "style_route", None):
                 style_request = _BrowserRequest("https://example.com/css/site.css")
@@ -700,6 +710,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             return SimpleNamespace(send=lambda *args: asyncio.sleep(0, result={"data": "mhtml"}))
 
     context = Context()
+    page = None
 
     class Browser:
         async def new_context(self, **kwargs):
@@ -730,9 +741,13 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
                   else "incomplete capture")
         assert f"Browser artifacts omitted for {reason}: example.com" in store.errors
     elif rendered_password:
-        assert fetched == ["https://example.com/"]
+        expected = ["https://example.com/"]
+        if rendered_password == "iframe_late" and redirect_timing == "screenshot":
+            expected.append("https://example.com/css/site.css")
+        assert fetched == expected
         assert not list((store.root / "browser").glob("*"))
-        assert "Browser artifacts omitted for populated credential input: example.com" in store.errors
+        reason = "sensitive frame" if rendered_password in {"iframe_text", "iframe_late"} else "populated credential input"
+        assert f"Browser artifacts omitted for {reason}: example.com" in store.errors
     else:
         assert fetched == ["https://example.com/"]
         assert (store.root / "browser/rendered.html").exists()
@@ -750,6 +765,38 @@ async def test_browser_frame_screen_fails_closed_on_evaluation_error():
 @pytest.mark.asyncio
 async def test_browser_frame_screen_fails_closed_on_frame_cap():
     assert await _has_populated_browser_input(SimpleNamespace(frames=[object()] * 17))
+
+
+@pytest.mark.asyncio
+async def test_browser_frame_content_screen_fails_closed_on_error_and_oversize():
+    class Frame:
+        def __init__(self, result=None, error=False):
+            self.result = result
+            self.error = error
+
+        async def evaluate(self, expression):
+            if self.error:
+                raise RuntimeError("frame detached")
+            return self.result
+
+    assert await _unsafe_browser_frames(SimpleNamespace(frames=[Frame(error=True)]))
+    assert await _unsafe_browser_frames(SimpleNamespace(frames=[Frame(None)]))
+    assert await _unsafe_browser_frames(SimpleNamespace(frames=[Frame("x" * 4_000_001)]))
+    assert await _unsafe_browser_frames(SimpleNamespace(frames=[Frame("<p>public</p>")] * 17))
+
+
+@pytest.mark.asyncio
+async def test_browser_response_secret_aborts_before_fulfill():
+    context = _BrowserContext()
+    route = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/html"},
+                                           b'<p>{"password":"correct-horse-battery-staple"}</p>')],
+                          context)
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=route.fetch)
+    await guard.handle(route)
+    assert route.aborted and route.fulfilled is None and guard.incomplete
+    assert "Chromium resource blocked: sensitive content" in store.errors
 
 
 @pytest.mark.asyncio
