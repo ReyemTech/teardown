@@ -103,6 +103,12 @@ def test_visual_screen_never_masks_credentials_inside_public_attributes(attribut
     (b'const state="authorization-state-value"', True),
     (b'const authCode="authorization-code-value"', True),
     (b'const oauthState="authorization-state-value"', True),
+    (b'const loginCode="authorization-code-value"', True),
+    (b'const ssoCode="authorization-code-value"', True),
+    (b'const sessionState="authorization-state-value"', True),
+    (b'const verificationCode="one-time-verification-value"', True),
+    (b'const recoveryCode="account-recovery-value"', True),
+    (b'const userState="ready"', False),
     (b'const key="sk_live_1234567890abcdef"', True),
 ])
 def test_visual_js_screen_allows_minified_code_but_blocks_credentials(body, expected):

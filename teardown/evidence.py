@@ -69,7 +69,9 @@ _JS_LITERAL_TOKEN = re.compile(
 )
 _JS_AUTH_FLOW_LITERAL = re.compile(
     rb"(?i)(?:(?<![A-Za-z0-9_$])(?:code|state)|"
-    rb"(?:auth|oauth|authorization)[_-]?(?:code|state))\s*[:=]\s*"
+    rb"(?:auth|oauth|authorization|login|sso|session|access|verification|"
+    rb"mfa|otp|reset|onetime|recovery|oidc|saml|refresh)[_-]?(?:code|state))"
+    rb"\s*[:=]\s*"
     rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|`[^`\r\n]{4,}`)"
 )
 _JS_JWT = re.compile(rb"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
