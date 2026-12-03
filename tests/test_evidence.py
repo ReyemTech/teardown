@@ -85,6 +85,33 @@ def test_visual_screen_never_masks_credentials_inside_public_attributes(attribut
     assert contains_visual_secret(markup, content_type="text/html")
 
 
+@pytest.mark.parametrize("body,expected", [
+    (b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}', False),
+    (b'token="actual-secret-value"', True),
+    (b'const config={"token":"actual-secret-value"}', True),
+    (b'api_key=realSecretValue', True),
+    (b'const key="sk_live_1234567890abcdef"', True),
+])
+def test_visual_js_screen_allows_minified_code_but_blocks_credentials(body, expected):
+    assert contains_visual_secret(body, content_type="application/javascript") is expected
+
+
+@pytest.mark.asyncio
+async def test_visual_only_browser_guard_keeps_safe_js_out_of_archive(tmp_path):
+    js = b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}'
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/app.js", "GET", 200,
+                      {"content-type": "application/javascript"}, js)
+    assert store.responses[-1]["body_state"] == "omitted-sensitive"
+    context = _BrowserContext()
+    route = _BrowserRoute([_BrowserResponse(200, {"content-type": "application/javascript"}, js)],
+                          context, _BrowserRequest(url="https://example.com/app.js"))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, visual_only=True)
+    await guard.handle(route)
+    assert route.fulfilled and not route.aborted and not guard.incomplete
+
+
 def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
     secret = b"correct-horse-battery-staple"
     body = b'{"password":"' + secret + b'"}'
@@ -915,6 +942,50 @@ async def test_browser_response_secret_aborts_before_fulfill():
     assert route.aborted and route.fulfilled is None and guard.incomplete
     assert guard.sensitive_resource
     assert "Chromium resource blocked: sensitive content" in store.errors
+
+
+@pytest.mark.asyncio
+async def test_browser_terminal_set_cookie_is_not_given_to_chromium():
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+
+    class CookieRoute(_BrowserRoute):
+        async def fetch(self, method, url, **kwargs):
+            self.fetched.append({"method": method, "url": url, **kwargs})
+            return self.responses.pop(0)
+
+        async def fulfill(self, **kwargs):
+            await super().fulfill(**kwargs)
+            if "set-cookie" in {key.lower() for key in kwargs["headers"]}:
+                context.cookie_urls.add("https://example.com/app.js")
+
+    page = CookieRoute([_BrowserResponse(200, {"content-type": "text/html",
+                                               "set-cookie": "session=private"},
+                                         b"<h1>Public</h1>")],
+                       context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=page.fetch)
+    await guard.handle(page)
+    assert page.fulfilled
+    assert "set-cookie" not in {key.lower() for key in page.fulfilled["headers"]}
+    asset = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/javascript"},
+                                           b"void 0")], context,
+                          _BrowserRequest(url="https://example.com/app.js"))
+    guard.fetch_one = asset.fetch
+    await guard.handle(asset)
+    assert asset.fulfilled and not asset.aborted and not guard.incomplete
+
+
+@pytest.mark.asyncio
+async def test_browser_blocked_same_host_asset_marks_capture_incomplete():
+    context = _BrowserContext()
+    context.cookie_urls.add("https://example.com/app.js")
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    asset = _BrowserRoute([], context, _BrowserRequest(url="https://example.com/app.js"))
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=asset.fetch)
+    await guard.handle(asset)
+    assert asset.aborted and guard.incomplete
 
 
 @pytest.mark.asyncio

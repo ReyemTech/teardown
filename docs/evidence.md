@@ -91,6 +91,12 @@ by the archive screen. In this visual-only mode, rendered HTML and MHTML are
 always omitted, including MIME-encoded copies; only screened screenshots and
 PDF can be retained. The CLI summary and Markdown report show the visual status
 and reason.
+During visual-only capture, public JavaScript bundles can run in Chromium after
+a separate in-memory screen that rejects credential literals and known token
+formats. The archive screen remains strict, so a bundle blocked from the WARC
+is not saved merely because the browser can render it. Browser response cookies
+are stripped before fulfillment, and a blocked same-host resource marks the
+visual capture incomplete.
 
 To verify a bundle, compare the report's manifest hash with
 `shasum -a 256 manifest.json`, then compare each stored file with its manifest

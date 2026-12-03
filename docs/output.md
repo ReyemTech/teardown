@@ -18,6 +18,8 @@ raw transfer hashes and explicit omissions.
 count, and a reason when capture was withheld or unavailable. Public CSP nonce
 and CSRF metadata can be screened in memory for screenshots and PDF while the
 original HTML response, rendered HTML and MHTML remain excluded from the archive.
+Visual-only browser JavaScript uses a separate in-memory credential screen;
+archive screening and omission states remain unchanged.
 
 ## History, cache, and artifacts
 

@@ -158,6 +158,8 @@ class BrowserRequestGuard:
                 return
             if not browser_request_allowed(current_url, method, headers, self.host,
                                            cookies_present=cookies_present):
+                if not is_navigation:
+                    self.incomplete = True
                 self.store.errors.append("Chromium request blocked: credential, scope, or method")
                 await route.abort()
                 return
@@ -204,7 +206,7 @@ class BrowserRequestGuard:
             binary_media = (mime.startswith(("image/", "font/", "audio/", "video/"))
                             and mime != "image/svg+xml")
             sensitive = (contains_visual_secret(response.body, content_type=content_type)
-                         if self.visual_only and mime == "text/html"
+                         if self.visual_only and mime in {"text/html", "text/javascript", "application/javascript"}
                          else contains_secret(response.body, content_type=content_type))
             if not binary_media and sensitive:
                 self.incomplete = True
@@ -214,7 +216,8 @@ class BrowserRequestGuard:
                 return
             clean_headers = {key: value for key, value in response.headers.items()
                              if key.lower() not in {"connection", "content-encoding",
-                                                    "content-length", "transfer-encoding"}}
+                                                    "content-length", "transfer-encoding",
+                                                    "set-cookie", "set-cookie2"}}
             await route.fulfill(status=response.status, headers=clean_headers, body=response.body)
             return
 
