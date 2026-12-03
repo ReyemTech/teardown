@@ -63,10 +63,11 @@ _JS_HIGH_RISK_ASSIGNMENT = re.compile(
     rb"[^\s,;<>]{4,}"
 )
 # Screen long numeric-looking auth values without depending on JavaScript number grammar.
-_JS_NUMERIC_LOOKING = rb"(?=[^\s,;<>{}()\[\]]{4})[+-]?(?:[0-9]|\.[0-9])"
+_JS_NUMERIC_START = rb"(?P<numeric>[+-]?(?:[0-9]|\.[0-9]))"
+_JS_NUMERIC_TOKEN_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.$"
 _JS_VISUAL_LITERAL = (
     rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|`[^`\r\n]{4,}`|"
-    + _JS_NUMERIC_LOOKING + rb")"
+    + _JS_NUMERIC_START + rb")"
 )
 _JS_LITERAL_TOKEN = re.compile(
     rb"(?i)(?:token|(?:access|refresh|id)[_-]?token|csrf|ticket|assertion|"
@@ -228,6 +229,18 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
     return False
 
 
+def _long_numeric_looking(data: bytes, start: int) -> bool:
+    """Count only the token; operators end it except an exponent sign."""
+    for index in range(start, min(start + 4, len(data))):
+        char = data[index]
+        if char in _JS_NUMERIC_TOKEN_CHARS:
+            continue
+        if char in b"+-" and (index == start or data[index - 1] in b"eE"):
+            continue
+        return False
+    return len(data) - start >= 4
+
+
 def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
     """Screen in-memory HTML for visual capture without relaxing archive screening."""
     if "javascript" in content_type.lower():
@@ -243,9 +256,13 @@ def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
         if (_QUOTED_CREDENTIAL.search(normalized) or _KNOWN_TOKENS.search(normalized)
                 or _BEARER.search(normalized) or _URI_PASSWORD.search(normalized)
                 or _JS_HIGH_RISK_ASSIGNMENT.search(normalized)
-                or _JS_LITERAL_TOKEN.search(normalized)
-                or _JS_AUTH_FLOW_LITERAL.search(normalized) or _JS_JWT.search(normalized)):
+                or _JS_JWT.search(normalized)):
             return True
+        for pattern in (_JS_LITERAL_TOKEN, _JS_AUTH_FLOW_LITERAL):
+            for match in pattern.finditer(normalized):
+                numeric_start = match.start("numeric")
+                if numeric_start < 0 or _long_numeric_looking(normalized, numeric_start):
+                    return True
         from .collectors.html_js import detect_secret_leaks
         return any(leak.type not in {"ga_measurement_id", "stripe_pk"}
                    for leak in detect_secret_leaks(text, ""))
