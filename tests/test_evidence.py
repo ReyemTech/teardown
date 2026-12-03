@@ -65,6 +65,38 @@ def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
         assert all(secret not in archive.read(name) for name in archive.namelist())
 
 
+@pytest.mark.parametrize("encoding,content_type", [
+    ("utf-16", "application/json"),
+    ("utf-16-le", "application/json; charset=utf-16-le"),
+    ("utf-16-be", "application/octet-stream"),
+    ("utf-32", "application/json"),
+])
+def test_encoded_password_is_omitted_from_warc_and_file_copy(tmp_path, encoding, content_type):
+    body = '{"password":"correct-horse-battery-staple"}'.encode(encoding)
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/config.json", "GET", 200,
+                      {"content-type": content_type}, body)
+    assert store.save_bytes("assets/config.json", body) is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert store.responses[0]["raw_sha256"] == hashlib.sha256(body).hexdigest()
+    assert store.files[0]["state"] == "omitted-sensitive"
+    assert body not in (store.root / "responses.warc").read_bytes()
+    with zipfile.ZipFile(store.root / "bundle.zip") as archive:
+        assert all(body not in archive.read(name) for name in archive.namelist())
+
+
+def test_uninspectable_nul_body_is_omitted(tmp_path):
+    body = b"\x00\xff\x00\xfeprivate\x00"
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/data", "GET", 200,
+                      {"content-type": "application/octet-stream"}, body)
+    assert store.save_bytes("assets/data.bin", body) is None
+    store.finalize()
+    assert store.responses[0]["body_state"] == "omitted-sensitive"
+    assert body not in (store.root / "responses.warc").read_bytes()
+
+
 def test_standalone_bearer_credential_is_omitted_from_all_evidence(tmp_path):
     secret = b"Bearer abcdefghijklmnopqrstuvwxyz123456"
     body = b'const authorization = "' + secret + b'";'
@@ -152,7 +184,7 @@ def test_store_budget_marks_omissions(tmp_path):
 
 def test_warc_survives_payload_budget_and_counts_omission_once(tmp_path):
     store = EvidenceStore(tmp_path / "evidence", max_bytes=1_000_000)
-    body = hashlib.shake_256(b"teardown-warc-budget-test").digest(950_000)
+    body = hashlib.shake_256(b"teardown-warc-budget-test").digest(950_000).replace(b"\x00", b"\x01")
     assert not contains_secret(body)
     store.record_http("https://example.com/", "GET", 200,
                       {"content-type": "application/octet-stream"}, body)
@@ -401,6 +433,16 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             pass
 
         async def goto(self, url, **kwargs):
+            socket = SimpleNamespace(closed=False)
+
+            async def close():
+                socket.closed = True
+
+            socket.close = close
+            assert self.context.web_socket_pattern.match("wss://example.com/live")
+            await self.context.web_socket_handler(socket)
+            assert socket.closed
+            self.context.socket = socket
             popup_request = _BrowserRequest("https://offhost.test/private", navigation=True)
             popup_route = _BrowserRoute([], self.context, popup_request)
             if self.context.handler is not None:
@@ -440,11 +482,17 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             super().__init__()
             self.handler = None
             self.popup_route = None
+            self.web_socket_handler = None
 
         async def route(self, pattern, handler):
             self.handler = handler
 
+        async def route_web_socket(self, pattern, handler):
+            self.web_socket_pattern = pattern
+            self.web_socket_handler = handler
+
         async def new_page(self):
+            assert self.web_socket_handler is not None
             return Page(self)
 
         async def new_cdp_session(self, page):
@@ -472,6 +520,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
     await capture_browser("https://example.com/", store, "browser", fetcher=Client())
     assert context.popup_route is not None
     assert context.popup_route.aborted
+    assert context.socket.closed
     if redirect_timing is not None:
         assert context.style_route.aborted
         assert fetched == ["https://example.com/", "https://example.com/css/site.css"]
@@ -480,6 +529,46 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
     else:
         assert fetched == ["https://example.com/"]
         assert (store.root / "browser/rendered.html").exists()
+
+
+@pytest.mark.asyncio
+async def test_browser_capture_without_web_socket_routing_stops_before_new_page(tmp_path, monkeypatch):
+    store = EvidenceStore(tmp_path / "evidence")
+    calls = []
+
+    class Context:
+        async def route(self, pattern, handler):
+            calls.append("http-route")
+
+        async def new_page(self):
+            calls.append("new-page")
+            raise AssertionError("page must not start without WebSocket guard")
+
+    class Browser:
+        async def new_context(self, **kwargs):
+            calls.append("context")
+            return Context()
+
+        async def close(self):
+            calls.append("close")
+
+    class Playwright:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kwargs:
+                                   asyncio.sleep(0, result=Browser())))
+
+        async def __aexit__(self, *args):
+            pass
+
+    class Client:
+        async def browser_fetch_one(self, method, url, **kwargs):
+            return _BrowserResponse(200, {"content-type": "text/html"}, b"public")
+
+    monkeypatch.setitem(sys.modules, "playwright.async_api",
+                        SimpleNamespace(async_playwright=lambda: Playwright()))
+    await capture_browser("https://example.com/", store, "browser", fetcher=Client())
+    assert calls == ["context", "http-route", "close"]
+    assert "Chromium capture omitted: WebSocket routing unavailable" in store.errors
 
 
 @pytest.mark.asyncio

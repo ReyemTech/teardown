@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from urllib.parse import urljoin, urlsplit
 from collections.abc import Awaitable, Callable
 
@@ -174,6 +175,21 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
             # Context routing also covers the first request of a popup. A
             # page route only attaches after that initial navigation starts.
             await context.route("**/*", guard.handle)
+            route_web_socket = getattr(context, "route_web_socket", None)
+            if route_web_socket is None:
+                store.errors.append("Chromium capture omitted: WebSocket routing unavailable")
+                await browser.close()
+                return
+
+            async def block_web_socket(route) -> None:
+                await route.close()
+
+            try:
+                await route_web_socket(re.compile(r"^wss?://", re.I), block_web_socket)
+            except Exception:
+                store.errors.append("Chromium capture omitted: WebSocket routing failed")
+                await browser.close()
+                return
             page = await context.new_page()
             await page.goto(navigation_url, wait_until="domcontentloaded", timeout=timeout_ms)
             await page.wait_for_timeout(500)

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import codecs
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,16 +38,52 @@ def _source_map_path(value: str) -> bool:
     return urlsplit(value).path.lower().endswith(".map")
 
 
-def contains_secret(data: bytes) -> bool:
+_TEXT_SUFFIXES = {".css", ".html", ".htm", ".js", ".json", ".map", ".mhtml",
+                  ".svg", ".txt", ".xml"}
+
+
+def _text_encoding(data: bytes, content_type: str) -> str | None:
+    for marker, encoding in ((codecs.BOM_UTF32_LE, "utf-32"),
+                             (codecs.BOM_UTF32_BE, "utf-32"),
+                             (codecs.BOM_UTF16_LE, "utf-16"),
+                             (codecs.BOM_UTF16_BE, "utf-16"),
+                             (codecs.BOM_UTF8, "utf-8-sig")):
+        if data.startswith(marker):
+            return encoding
+    match = re.search(r"(?:^|;)\s*charset\s*=\s*[\"']?([a-zA-Z0-9._-]+)",
+                      content_type, re.I)
+    return match.group(1) if match else None
+
+
+def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = False) -> bool:
     if (_SENSITIVE_BODY.search(data) or _QUOTED_CREDENTIAL.search(data)
             or _KNOWN_TOKENS.search(data) or _BEARER.search(data)
             or _URI_PASSWORD.search(data)):
         return True
-    if len(data) > 8_000_000 or b"\x00" in data[:4096]:
-        return False
+    nul_present = b"\x00" in data
+    textual = (text_hint or content_type.lower().startswith("text/")
+               or any(word in content_type.lower() for word in
+                      ("json", "javascript", "xml", "svg")))
+    encoding = _text_encoding(data, content_type)
+    if len(data) > 8_000_000:
+        return textual or nul_present or encoding is not None
+    if nul_present and encoding is None:
+        # An undeclared binary-looking body could be UTF-16 without a BOM.
+        return True
+    try:
+        decoded = data.decode(encoding or "utf-8", errors="strict")
+    except (LookupError, UnicodeError):
+        return textual or encoding is not None
+    if "\x00" in decoded:
+        return True
+    normalized = decoded.encode("utf-8")
+    if (_SENSITIVE_BODY.search(normalized) or _QUOTED_CREDENTIAL.search(normalized)
+            or _KNOWN_TOKENS.search(normalized) or _BEARER.search(normalized)
+            or _URI_PASSWORD.search(normalized)):
+        return True
     from .collectors.html_js import detect_secret_leaks
     return any(leak.type not in {"ga_measurement_id", "stripe_pk"}
-               for leak in detect_secret_leaks(data.decode("utf-8", errors="ignore"), ""))
+               for leak in detect_secret_leaks(decoded, ""))
 
 
 def timestamp_request(sha256_hex: str) -> bytes:
@@ -95,7 +132,7 @@ class EvidenceStore:
             self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
                                "raw_sha256": original_hash, "state": state})
             return None
-        if sanitize and contains_secret(data):
+        if sanitize and contains_secret(data, text_hint=path.suffix.lower() in _TEXT_SUFFIXES):
             self.omitted_count += 1
             self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
                                "raw_sha256": original_hash, "state": "omitted-sensitive"})
@@ -148,7 +185,10 @@ class EvidenceStore:
             inspection_complete = not encoded and not truncated
         if inspected_body is None and not encoded:
             inspected_body = raw_body
-        sensitive = contains_secret(raw_body) or (inspected_body is not None and contains_secret(inspected_body))
+        content_type = clean_headers.get("content-type", "")
+        sensitive = ((not encoded and contains_secret(raw_body, content_type=content_type))
+                     or (inspected_body is not None
+                         and contains_secret(inspected_body, content_type=content_type)))
         oversized_map = (_source_map_path(safe)
                          and (len(raw_body) > MAX_ARTIFACT_BYTES
                               or (inspected_body is not None
