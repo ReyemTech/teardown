@@ -7,7 +7,8 @@ import re
 from urllib.parse import urljoin, urlsplit
 from collections.abc import Awaitable, Callable
 
-from .evidence import EvidenceStore, contains_secret, contains_visual_secret
+from .evidence import (EvidenceStore, contains_secret, contains_visual_secret,
+                       mask_public_visual_metadata)
 from .http_client import HttpClient, USER_AGENT
 from .safety import has_sensitive_query, is_sensitive_name
 
@@ -215,11 +216,18 @@ class BrowserRequestGuard:
                 self.store.errors.append("Chromium resource blocked: sensitive content")
                 await route.abort()
                 return
+            body = (mask_public_visual_metadata(response.body)
+                    if self.visual_only and mime == "text/html" else response.body)
+            if len(body) > _MAX_RESOURCE_BYTES:
+                self.incomplete = True
+                self.store.errors.append("Chromium resource blocked: size cap")
+                await route.abort()
+                return
             clean_headers = {key: value for key, value in response.headers.items()
                              if key.lower() not in {"connection", "content-encoding",
                                                     "content-length", "transfer-encoding",
                                                     "set-cookie", "set-cookie2"}}
-            await route.fulfill(status=response.status, headers=clean_headers, body=response.body)
+            await route.fulfill(status=response.status, headers=clean_headers, body=body)
             return
 
 

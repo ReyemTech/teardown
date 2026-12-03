@@ -1116,7 +1116,12 @@ async def test_blocked_sensitive_main_navigation_is_reported_as_withheld(tmp_pat
 
 @pytest.mark.asyncio
 async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monkeypatch):
-    html = ('<h1>Public</h1><script nonce="public-nonce-123456" '
+    html = ('<style>script {display:block}'
+            'script::before {content:attr(nonce)}'
+            'script::after {content:attr(data-csrf)}'
+            'meta {display:block} meta::before {content:attr(content)}</style>'
+            '<meta name="csrf-token" content="public-meta-123456">'
+            '<h1>Public</h1><script nonce="public-nonce-123456" '
             'data-csrf="public-csrf-123456">'
             'const painted=atob("cHJpdmF0ZS12YWx1ZQ==");ctx.fillText(painted,10,10)'
             '</script>')
@@ -1137,6 +1142,7 @@ async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monke
             route = _BrowserRoute([], self.context, _BrowserRequest(url, navigation=True))
             await self.context.handler(route)
             assert route.fulfilled and not route.aborted
+            self.rendered_html = route.fulfilled["body"].decode()
             if self.context.java_script_enabled:
                 self.context.canvas_script_executions += 1
 
@@ -1145,16 +1151,16 @@ async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monke
 
         async def evaluate(self, expression):
             if "document.documentElement.outerHTML" in expression:
-                return html
+                return self.rendered_html
             if "querySelectorAll('*')" in expression:
                 return False
             return True
 
         async def screenshot(self, **kwargs):
-            return b"static screenshot"
+            return ("static screenshot: " + self.rendered_html).encode()
 
         async def pdf(self, **kwargs):
-            return b"static pdf"
+            return ("static pdf: " + self.rendered_html).encode()
 
         async def set_viewport_size(self, size):
             pass
@@ -1199,9 +1205,14 @@ async def test_visual_only_static_capture_disables_canvas_script(tmp_path, monke
     assert len(contexts) == 1
     assert contexts[0].java_script_enabled is False
     assert contexts[0].canvas_script_executions == 0
-    assert (store.root / "browser/desktop.png").read_bytes() == b"static screenshot"
-    assert (store.root / "browser/mobile.png").read_bytes() == b"static screenshot"
-    assert (store.root / "browser/page.pdf").read_bytes() == b"static pdf"
+    for name in ("desktop.png", "mobile.png", "page.pdf"):
+        visual = (store.root / "browser" / name).read_bytes()
+        assert b"content:attr(nonce)" in visual
+        assert b"content:attr(data-csrf)" in visual
+        assert b"content:attr(content)" in visual
+        assert b"public-nonce-123456" not in visual
+        assert b"public-csrf-123456" not in visual
+        assert b"public-meta-123456" not in visual
     assert not (store.root / "browser/rendered.html").exists()
     assert not (store.root / "browser/page.mhtml").exists()
 

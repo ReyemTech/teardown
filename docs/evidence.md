@@ -87,10 +87,13 @@ The manifest and scan JSON also record `visual_captures` by host, including
 whether desktop/mobile screenshots and PDF were saved, withheld for sensitive
 content, or unavailable. A public CSP nonce or CSRF attribute can be ignored
 for the in-memory visual screen, but the original HTML response remains omitted
-by the archive screen. In this visual-only mode, rendered HTML and MHTML are
-always omitted, including MIME-encoded copies; only screened screenshots and
-PDF can be retained. The CLI summary and Markdown report show the visual status
-and reason.
+by the archive screen. Those allowlisted attribute values are replaced in the
+HTML sent to Chromium, so CSS using `attr(nonce)`, `attr(data-csrf)`, or a CSRF
+meta tag's `attr(content)` cannot paint the original values. This can change
+styles guarded by a CSP nonce. In this visual-only mode, rendered HTML and MHTML
+are always omitted, including MIME-encoded copies; only screened screenshots
+and PDF can be retained. The CLI summary and Markdown report show the visual
+status and reason.
 During visual-only capture, Chromium disables page JavaScript before navigation.
 Static HTML and CSS can still produce screenshots and PDFs, but content drawn or
 loaded by scripts may be missing. Any JavaScript response the browser requests

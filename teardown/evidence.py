@@ -247,6 +247,29 @@ def _long_numeric_looking(data: bytes, start: int) -> bool:
     return len(data) - start >= 4
 
 
+def mask_public_visual_metadata(data: bytes) -> bytes:
+    """Replace only allowlisted HTML metadata before visual rendering."""
+    def mask_attribute(match: re.Match[bytes], replacement: bytes) -> bytes:
+        value = match.group().split(b"=", 1)[1].strip().strip(b"\"'")
+        return match.group() if contains_secret(value) else replacement
+
+    def mask_public_metadata(match: re.Match[bytes]) -> bytes:
+        tag = match.group()
+        name = tag[1:].split(None, 1)[0].split(b">", 1)[0].lower()
+        if name in {b"script", b"style"}:
+            tag = _NONCE_ATTRIBUTE.sub(lambda item: mask_attribute(
+                item, b' data-teardown-public="omitted"'), tag)
+        if name == b"script":
+            tag = _CSRF_ATTRIBUTE.sub(lambda item: mask_attribute(
+                item, b' data-teardown-public="omitted"'), tag)
+        if name == b"meta" and _CSRF_META_NAME.search(tag):
+            tag = _CONTENT_ATTRIBUTE.sub(lambda item: mask_attribute(
+                item, b' content="omitted"'), tag)
+        return tag
+
+    return _PUBLIC_VISUAL_TAG.sub(mask_public_metadata, data)
+
+
 def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
     """Screen in-memory HTML for visual capture without relaxing archive screening."""
     if "javascript" in content_type.lower():
@@ -275,25 +298,7 @@ def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
     if "html" not in content_type.lower():
         return contains_secret(data, content_type=content_type)
 
-    def mask_attribute(match: re.Match[bytes], replacement: bytes) -> bytes:
-        value = match.group().split(b"=", 1)[1].strip().strip(b"\"'")
-        return match.group() if contains_secret(value) else replacement
-
-    def mask_public_metadata(match: re.Match[bytes]) -> bytes:
-        tag = match.group()
-        name = tag[1:].split(None, 1)[0].split(b">", 1)[0].lower()
-        if name in {b"script", b"style"}:
-            tag = _NONCE_ATTRIBUTE.sub(lambda item: mask_attribute(
-                item, b' data-teardown-public="omitted"'), tag)
-        if name == b"script":
-            tag = _CSRF_ATTRIBUTE.sub(lambda item: mask_attribute(
-                item, b' data-teardown-public="omitted"'), tag)
-        if name == b"meta" and _CSRF_META_NAME.search(tag):
-            tag = _CONTENT_ATTRIBUTE.sub(lambda item: mask_attribute(
-                item, b' content="omitted"'), tag)
-        return tag
-
-    screened = _PUBLIC_VISUAL_TAG.sub(mask_public_metadata, data)
+    screened = mask_public_visual_metadata(data)
     return contains_secret(screened, content_type=content_type)
 
 
