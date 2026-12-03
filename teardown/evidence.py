@@ -69,15 +69,17 @@ _JS_VISUAL_LITERAL = (
     rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|`[^`\r\n]{4,}`|"
     + _JS_NUMERIC_START + rb")"
 )
+# Grouping parentheses may wrap a literal without changing its value.
+_JS_VISUAL_VALUE = rb"\s*(?:\(\s*)*" + _JS_VISUAL_LITERAL
 _JS_LITERAL_TOKEN = re.compile(
     rb"(?i)(?:token|(?:access|refresh|id)[_-]?token|csrf|ticket|assertion|"
-    rb"samlresponse)\s*[:=]\s*" + _JS_VISUAL_LITERAL
+    rb"samlresponse)\s*[:=]" + _JS_VISUAL_VALUE
 )
 _JS_AUTH_FLOW_LITERAL = re.compile(
     rb"(?i)(?:(?<![A-Za-z0-9_$])(?:code|state)|"
     rb"(?:auth|oauth|authorization|login|sso|session|access|verification|"
     rb"mfa|otp|reset|onetime|recovery|oidc|saml|refresh)[_-]?(?:code|state))"
-    rb"\s*[:=]\s*" + _JS_VISUAL_LITERAL
+    rb"\s*[:=]" + _JS_VISUAL_VALUE
 )
 _JS_JWT = re.compile(rb"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
 
