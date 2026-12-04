@@ -121,6 +121,16 @@ def test_visual_screen_never_masks_credentials_inside_public_attributes(attribut
     assert contains_visual_secret(markup, content_type="text/html")
 
 
+@pytest.mark.parametrize("visible", [
+    b'<p>private-csrf-123456</p>',
+    b'<style>p::before {content:"private-csrf-123456"}</style>',
+    b'<p>private-csrf-12345&#54;</p>',
+])
+def test_visual_screen_withholds_metadata_value_reused_in_renderable_markup(visible):
+    markup = b'<script data-csrf="private-csrf-123456"></script>' + visible
+    assert contains_visual_secret(markup, content_type="text/html")
+
+
 @pytest.mark.parametrize("body,expected", [
     (b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}', True),
     (b'const userState="ready";trackingCode=nextCode;nonce="style_nonce"', True),
@@ -1116,7 +1126,8 @@ async def test_blocked_sensitive_main_navigation_is_reported_as_withheld(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unsanitized_rendered_markup", [None, "frame", "top", "blocked_iframe"])
+@pytest.mark.parametrize("unsanitized_rendered_markup", [None, "frame", "top", "blocked_iframe",
+                                                         "late_text"])
 async def test_visual_only_static_capture_disables_canvas_script(
         tmp_path, monkeypatch, unsanitized_rendered_markup):
     html = ('<style>script {display:block}'
@@ -1147,6 +1158,7 @@ async def test_visual_only_static_capture_disables_canvas_script(
         def __init__(self, context):
             self.context = context
             self.frames = [self, Frame()] if unsanitized_rendered_markup == "frame" else [self]
+            self.markup_reads = 0
 
         async def goto(self, url, **kwargs):
             route = _BrowserRoute([], self.context, _BrowserRequest(url, navigation=True))
@@ -1168,6 +1180,9 @@ async def test_visual_only_static_capture_disables_canvas_script(
 
         async def evaluate(self, expression):
             if "document.documentElement.outerHTML" in expression:
+                self.markup_reads += 1
+                if unsanitized_rendered_markup == "late_text" and self.markup_reads == 4:
+                    return self.rendered_html + '<p>public-csrf-123456</p>'
                 if unsanitized_rendered_markup == "top":
                     return self.rendered_html + embedded_html
                 return self.rendered_html
@@ -1293,6 +1308,16 @@ async def test_browser_frame_content_screens_html_entities():
             return '<pre>{&quot;password&quot;:&quot;correct-horse-battery-staple&quot;}</pre>'
 
     assert await _unsafe_browser_frames(SimpleNamespace(frames=[Frame()]))
+
+
+@pytest.mark.asyncio
+async def test_browser_frame_screen_withholds_reused_masked_value():
+    class Frame:
+        async def evaluate(self, expression):
+            return '<p>private-csrf-12345&#54;</p>'
+
+    assert await _unsafe_browser_frames(
+        SimpleNamespace(frames=[Frame()]), {b"private-csrf-123456"})
 
 
 @pytest.mark.asyncio
@@ -1427,6 +1452,35 @@ async def test_visual_only_browser_accepts_public_nonce_and_csrf_but_not_passwor
                                 fetch_one=unsafe.fetch, visual_only=True)
     await guard.handle(unsafe)
     assert unsafe.aborted and unsafe.fulfilled is None and guard.incomplete
+
+    reused = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/html"},
+                                            public_html + b'<p>public-csrf-123456</p>')],
+                           context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=reused.fetch, visual_only=True)
+    await guard.handle(reused)
+    assert reused.aborted and reused.fulfilled is None and guard.incomplete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("css_first", [False, True])
+async def test_visual_only_browser_withholds_masked_value_reused_in_css(css_first):
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    html_route = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/html"},
+                                              b'<script data-csrf="private-csrf-123456"></script>')],
+                               context, _BrowserRequest(navigation=True))
+    css_route = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/css"},
+                                             b'p::before {content:"private-csrf-123456"}')],
+                              context, _BrowserRequest(url="https://example.com/style.css"))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=html_route.fetch, visual_only=True)
+    for route in ([css_route, html_route] if css_first else [html_route, css_route]):
+        guard.fetch_one = route.fetch
+        await guard.handle(route)
+    assert guard.incomplete and guard.sensitive_resource
+    assert (html_route.aborted if css_first else css_route.aborted)
 
 
 @pytest.mark.asyncio

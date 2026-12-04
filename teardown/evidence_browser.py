@@ -8,7 +8,7 @@ from urllib.parse import urljoin, urlsplit
 from collections.abc import Awaitable, Callable
 
 from .evidence import (EvidenceStore, contains_secret, contains_visual_secret,
-                       mask_public_visual_metadata)
+                       exposes_masked_visual_metadata, mask_public_visual_metadata)
 from .http_client import HttpClient, USER_AGENT
 from .safety import has_sensitive_query, is_sensitive_name
 
@@ -18,6 +18,7 @@ _MAX_RESOURCE_BYTES = 4_000_000
 _MAX_BROWSER_ARTIFACT_BYTES = 16_000_000
 _MAX_BROWSER_FRAMES = 16
 _MAX_FRAME_HTML_BYTES = 4_000_000
+_MAX_VISUAL_MATERIAL_BYTES = 8_000_000
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _BOUNDED_FRAME_HTML = r"""() => {
     const html = document.documentElement.outerHTML;
@@ -78,7 +79,7 @@ async def _has_populated_browser_input(page) -> bool:
     return False
 
 
-async def _unsafe_browser_frames(page) -> bool:
+async def _unsafe_browser_frames(page, masked_values: set[bytes] | None = None) -> bool:
     """Inspect bounded rendered markup in every frame, including ordinary text."""
     try:
         frames = list(page.frames)
@@ -91,17 +92,18 @@ async def _unsafe_browser_frames(page) -> bool:
             encoded = html.encode("utf-8")
             # HTTP HTML was already masked before fulfillment. Rendered markup
             # can also come from data: frames or DOM insertions that bypass it.
-            if len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True):
+            if (len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True)
+                    or exposes_masked_visual_metadata(encoded, masked_values or set())):
                 return True
     except Exception:
         return True
     return False
 
 
-async def _browser_screen_reason(page) -> str | None:
+async def _browser_screen_reason(page, masked_values: set[bytes] | None = None) -> str | None:
     if await _has_populated_browser_input(page):
         return "populated credential input"
-    if await _unsafe_browser_frames(page):
+    if await _unsafe_browser_frames(page, masked_values):
         return "sensitive frame"
     return None
 
@@ -130,6 +132,9 @@ class BrowserRequestGuard:
         self.lock = asyncio.Lock()
         self.incomplete = False
         self.sensitive_resource = False
+        self.masked_values: set[bytes] = set()
+        self._visual_material: list[bytes] = []
+        self._visual_material_bytes = 0
 
     async def handle(self, route) -> None:
         request = route.request
@@ -210,8 +215,29 @@ class BrowserRequestGuard:
                 self.sensitive_resource = True
                 await block("Chromium resource blocked: sensitive content")
                 return
-            body = (mask_public_visual_metadata(response.body)
-                    if self.visual_only and mime == "text/html" else response.body)
+            try:
+                body = (mask_public_visual_metadata(response.body,
+                                                    removed_values=self.masked_values)
+                        if self.visual_only and mime == "text/html" else response.body)
+            except ValueError:
+                self.incomplete = True
+                self.sensitive_resource = True
+                await block("Chromium resource blocked: sensitive content")
+                return
+            if self.visual_only and not binary_media and (
+                    mime.startswith("text/") or mime in {"application/javascript",
+                                                      "application/x-javascript", "image/svg+xml"}):
+                self._visual_material_bytes += len(body)
+                if (self._visual_material_bytes > _MAX_VISUAL_MATERIAL_BYTES
+                        or exposes_masked_visual_metadata(body, self.masked_values,
+                                                           content_type=content_type)
+                        or any(exposes_masked_visual_metadata(prior, self.masked_values)
+                               for prior in self._visual_material)):
+                    self.incomplete = True
+                    self.sensitive_resource = True
+                    await block("Chromium resource blocked: sensitive content")
+                    return
+                self._visual_material.append(body)
             if len(body) > _MAX_RESOURCE_BYTES:
                 self.incomplete = True
                 await block("Chromium resource blocked: size cap")
@@ -321,7 +347,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for {reason}: {host}")
                 await browser.close()
                 return
-            screen_reason = await _browser_screen_reason(page)
+            screen_reason = await _browser_screen_reason(page, guard.masked_values)
             if screen_reason:
                 store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                 await browser.close()
@@ -344,7 +370,8 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 await browser.close()
                 return
             encoded = dom.encode("utf-8")
-            if len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True):
+            if (len(encoded) > _MAX_FRAME_HTML_BYTES or contains_secret(encoded, text_hint=True)
+                    or exposes_masked_visual_metadata(encoded, guard.masked_values)):
                 store.errors.append(f"Browser artifacts omitted for sensitive DOM: {host}")
                 await browser.close()
                 return
@@ -363,7 +390,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 stage(f"{prefix}/page.pdf", await page.pdf(print_background=True),
                       sanitize=False, safety_note=visual_note)
                 await page.set_viewport_size({"width": 390, "height": 844})
-                screen_reason = await _browser_screen_reason(page)
+                screen_reason = await _browser_screen_reason(page, guard.masked_values)
                 if screen_reason:
                     store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                     await browser.close()
@@ -374,7 +401,7 @@ async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                 store.errors.append(f"Browser artifacts omitted for size cap: {host}")
                 await browser.close()
                 return
-            screen_reason = await _browser_screen_reason(page)
+            screen_reason = await _browser_screen_reason(page, guard.masked_values)
             if screen_reason:
                 store.errors.append(f"Browser artifacts omitted for {screen_reason}: {host}")
                 await browser.close()

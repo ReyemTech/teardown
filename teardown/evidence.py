@@ -57,6 +57,7 @@ _NONCE_ATTRIBUTE = re.compile(rb"\snonce\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
 _CSRF_ATTRIBUTE = re.compile(rb"\sdata-csrf\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
 _CSRF_META_NAME = re.compile(rb"\sname\s*=\s*(?:\"csrf-token\"|'csrf-token')", re.I)
 _CONTENT_ATTRIBUTE = re.compile(rb"\scontent\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
+_MAX_MASKED_VISUAL_VALUES = 64
 _JS_HIGH_RISK_ASSIGNMENT = re.compile(
     rb"(?i)(?:api[_-]?key|(?:client|private)[_-]?secret|secret|password|"
     rb"authorization|bearer|private[_-]?key|session[_-]?id|credential|nonce)\s*[:=]\s*"
@@ -247,11 +248,17 @@ def _long_numeric_looking(data: bytes, start: int) -> bool:
     return len(data) - start >= 4
 
 
-def mask_public_visual_metadata(data: bytes) -> bytes:
+def mask_public_visual_metadata(data: bytes, *, removed_values: set[bytes] | None = None) -> bytes:
     """Replace only allowlisted HTML metadata before visual rendering."""
     def mask_attribute(match: re.Match[bytes], replacement: bytes) -> bytes:
         value = match.group().split(b"=", 1)[1].strip().strip(b"\"'")
-        return match.group() if contains_secret(value) else replacement
+        if contains_secret(value):
+            return match.group()
+        if removed_values is not None:
+            removed_values.add(value)
+            if len(removed_values) > _MAX_MASKED_VISUAL_VALUES:
+                raise ValueError("masked visual metadata budget exceeded")
+        return replacement
 
     def mask_public_metadata(match: re.Match[bytes]) -> bytes:
         tag = match.group()
@@ -268,6 +275,23 @@ def mask_public_visual_metadata(data: bytes) -> bytes:
         return tag
 
     return _PUBLIC_VISUAL_TAG.sub(mask_public_metadata, data)
+
+
+def exposes_masked_visual_metadata(data: bytes, values: set[bytes], *,
+                                   content_type: str = "") -> bool:
+    """Fail closed if a removed value remains in bounded renderable material."""
+    if not values:
+        return False
+    if len(data) > _MAX_ENTITY_INSPECTION_BYTES:
+        return True
+    try:
+        decoded = data.decode(_text_encoding(data, content_type) or "utf-8", errors="strict")
+    except (LookupError, UnicodeError):
+        return True
+    normalized = _normalize_entities(decoded)
+    if normalized is None:
+        return True
+    return any(value.decode("ascii") in normalized for value in values)
 
 
 def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
@@ -298,8 +322,14 @@ def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
     if "html" not in content_type.lower():
         return contains_secret(data, content_type=content_type)
 
-    screened = mask_public_visual_metadata(data)
-    return contains_secret(screened, content_type=content_type)
+    removed_values: set[bytes] = set()
+    try:
+        screened = mask_public_visual_metadata(data, removed_values=removed_values)
+    except ValueError:
+        return True
+    return (exposes_masked_visual_metadata(screened, removed_values,
+                                           content_type=content_type)
+            or contains_secret(screened, content_type=content_type))
 
 
 def timestamp_request(sha256_hex: str) -> bytes:
