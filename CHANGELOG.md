@@ -2,6 +2,83 @@
 
 <!-- version list -->
 
+## v0.7.1 (2026-12-04)
+
+### Bug Fixes
+
+- Close visual capture screening and budget gaps
+  ([`b6c7dfb`](https://github.com/ReyemTech/teardown/commit/b6c7dfb49bda0dccd6aba3467f7839b4cb795903))
+
+- Conservatively screen numeric-looking auth values
+  ([`30250c1`](https://github.com/ReyemTech/teardown/commit/30250c1d6836972c2367d8b152afd5e9e2c29539))
+
+- Disable page scripts in visual-only captures
+  ([`7b42188`](https://github.com/ReyemTech/teardown/commit/7b42188fca1613e857c4d1756c92877dee5bc667))
+
+- Keep browser capture on injected transport
+  ([`63b7d4e`](https://github.com/ReyemTech/teardown/commit/63b7d4ee44da15f6caa3216d168626744207726e))
+
+- Mark blocked local browser assets incomplete
+  ([`1e55725`](https://github.com/ReyemTech/teardown/commit/1e55725d18248bdab3793e343a153f84efbd38cc))
+
+- Mask visual metadata before browser rendering
+  ([`a1cb75d`](https://github.com/ReyemTech/teardown/commit/a1cb75d7a1e30716e12e5f153dae9b8e4fd2eee2))
+
+- Omit encoded browser archives in visual-only mode
+  ([`ee898ec`](https://github.com/ReyemTech/teardown/commit/ee898ec34d10614b4c3896b9c6e725b6ca262a1d))
+
+- Report fully budgeted visual captures
+  ([`5582302`](https://github.com/ReyemTech/teardown/commit/558230286e6e86f677fa12a5aeda46290f3bf71d))
+
+- Retain charset for visual material rechecks
+  ([`3405ad7`](https://github.com/ReyemTech/teardown/commit/3405ad791ea82fccf34049418008aeadfb9e2e85))
+
+- Retain safe visuals for token-bearing pages
+  ([`276b6f3`](https://github.com/ReyemTech/teardown/commit/276b6f302f53aa7946fcc0f18bff50c92f3c3ba1))
+
+- Screen authentication literals in visual scripts
+  ([`44d9956`](https://github.com/ReyemTech/teardown/commit/44d9956b6f95ada5847ba6a45cce6d5b6913b618))
+
+- Screen browser scripts separately from archive evidence
+  ([`a704099`](https://github.com/ReyemTech/teardown/commit/a704099f5871f56546351dceaa78d18115036f8c))
+
+- Screen commented JavaScript credential literals
+  ([`971eae1`](https://github.com/ReyemTech/teardown/commit/971eae1e26949f9eb9e004656eb07311eb73f546))
+
+- Screen decoded JavaScript for visual capture
+  ([`684e10b`](https://github.com/ReyemTech/teardown/commit/684e10b72bd19cb04aba0712889a9bbc4bc3349c))
+
+- Screen JavaScript numeric auth literals
+  ([`2a9b27d`](https://github.com/ReyemTech/teardown/commit/2a9b27dc37f5e16a490ff64153a10bfe07ab2a19))
+
+- Screen numeric authentication literals
+  ([`7927525`](https://github.com/ReyemTech/teardown/commit/7927525bffdd09b9af2f951776f98b32d739b7e9))
+
+- Screen parenthesized JavaScript credential literals
+  ([`5a23d37`](https://github.com/ReyemTech/teardown/commit/5a23d37559025684c14065fc7e55609aacd7e7ff))
+
+- Screen prefixed authentication flow literals
+  ([`9b1117d`](https://github.com/ReyemTech/teardown/commit/9b1117d67fbd5628e9b4ee609cf75b01ae01872c))
+
+- Screen prefixed credentials during visual capture
+  ([`520547a`](https://github.com/ReyemTech/teardown/commit/520547a2216d22b02bdf92ab5254f5ca91c1d7a1))
+
+- Screen rendered browser markup strictly
+  ([`dabc6ee`](https://github.com/ReyemTech/teardown/commit/dabc6ee2924dab4a37a1daffb026194e1d595fca))
+
+- Stop numeric auth screening at operators
+  ([`8f60f07`](https://github.com/ReyemTech/teardown/commit/8f60f072e5a7a52b12020c42497917221ae8f38c))
+
+- Withhold captures with blocked iframe navigations
+  ([`4360636`](https://github.com/ReyemTech/teardown/commit/4360636bfbae91b9f27c84097b36ccf4375ad614))
+
+- Withhold sensitive nonce navigation captures
+  ([`2bf1ebd`](https://github.com/ReyemTech/teardown/commit/2bf1ebdb469a2639e74b8bc83a9c4c88a24ca9ef))
+
+- Withhold visuals when masked metadata is renderable
+  ([`3923dfb`](https://github.com/ReyemTech/teardown/commit/3923dfb4888f9d5b1c26fde53a6bd43b78b4f57d))
+
+
 ## v0.7.0 (2026-12-03)
 
 ### Bug Fixes
