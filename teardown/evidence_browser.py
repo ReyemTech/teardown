@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 
 from .evidence import (EvidenceStore, contains_secret, contains_visual_secret,
                        exposes_masked_visual_metadata, mask_public_visual_metadata)
-from .http_client import HttpClient, USER_AGENT
+from .http_client import Fetcher, HttpClient, USER_AGENT
 from .safety import has_sensitive_query, is_sensitive_name
 
 _MAX_BROWSER_REQUESTS = 60
@@ -204,12 +204,18 @@ class BrowserRequestGuard:
                 return
             content_type = response_headers.get("content-type", "")
             mime = content_type.split(";", 1)[0].strip().lower()
+            html_response = (mime in {"text/html", "application/xhtml+xml"}
+                             or (not mime and is_navigation))
             binary_media = (mime.startswith(("image/", "font/", "audio/", "video/"))
                             and mime != "image/svg+xml")
-            sensitive = (contains_visual_secret(response.body, content_type=content_type)
-                         if self.visual_only and mime in {"text/html", "text/javascript",
-                                                          "application/javascript", "application/x-javascript"}
-                         else contains_secret(response.body, content_type=content_type))
+            if self.visual_only and html_response:
+                sensitive = contains_visual_secret(
+                    response.body, content_type=content_type or "text/html")
+            elif self.visual_only and mime in {"text/javascript", "application/javascript",
+                                               "application/x-javascript"}:
+                sensitive = contains_visual_secret(response.body, content_type=content_type)
+            else:
+                sensitive = contains_secret(response.body, content_type=content_type)
             if not binary_media and sensitive:
                 self.incomplete = True
                 self.sensitive_resource = True
@@ -218,14 +224,14 @@ class BrowserRequestGuard:
             try:
                 body = (mask_public_visual_metadata(response.body,
                                                     removed_values=self.masked_values)
-                        if self.visual_only and mime == "text/html" else response.body)
+                        if self.visual_only and html_response else response.body)
             except ValueError:
                 self.incomplete = True
                 self.sensitive_resource = True
                 await block("Chromium resource blocked: sensitive content")
                 return
             if self.visual_only and not binary_media and (
-                    mime.startswith("text/") or mime in {"application/javascript",
+                    html_response or mime.startswith("text/") or mime in {"application/javascript",
                                                       "application/x-javascript", "image/svg+xml"}):
                 self._visual_material_bytes += len(body)
                 if (self._visual_material_bytes > _MAX_VISUAL_MATERIAL_BYTES
@@ -278,10 +284,14 @@ async def resolve_browser_navigation(url: str, host: str, store: EvidenceStore,
 
 async def capture_browser(url: str, store: EvidenceStore, prefix: str,
                           *, timeout_ms: int = 15000,
-                          fetcher: HttpClient | None = None,
+                          fetcher: Fetcher | None = None,
                           visual_only: bool = False) -> None:
     """Capture one same-host page. Report missing Chromium as partial evidence."""
     host = urlsplit(url).hostname
+    if fetcher is not None and not callable(getattr(fetcher, "browser_fetch_one", None)):
+        store.errors.append("Chromium capture omitted: browser fetch unavailable")
+        store.errors.append(f"Browser artifacts omitted for browser fetch unavailable: {host}")
+        return
     try:
         from playwright.async_api import async_playwright
     except ImportError:

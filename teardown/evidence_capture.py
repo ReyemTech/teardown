@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlsplit
 from .evidence import EvidenceStore, contains_secret
 from .evidence_browser import capture_browser
 from .evidence_extract import extract_page
-from .http_client import Fetcher, FetchResponse, HttpClient, USER_AGENT
+from .http_client import Fetcher, FetchResponse, USER_AGENT
 from .safety import has_sensitive_query, safe_url
 
 _PRIORITY = ("about", "pricing", "terms", "privacy", "contact")
@@ -76,7 +76,7 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
             if browser:
                 browser_attempts += 1
                 await capture_browser(effective_url, store, prefix, visual_only=True,
-                                      fetcher=fetcher if isinstance(fetcher, HttpClient) else None)
+                                      fetcher=fetcher)
             continue
         store.save_bytes(f"{prefix}/server.html", html, source_url=effective_url)
         extracted = extract_page(response.text, effective_url)
@@ -86,8 +86,7 @@ async def capture_host(url: str, fetcher: Fetcher, store: EvidenceStore,
                       "path": f"{prefix}/server.html"})
         if browser:
             browser_attempts += 1
-            await capture_browser(effective_url, store, prefix,
-                                  fetcher=fetcher if isinstance(fetcher, HttpClient) else None)
+            await capture_browser(effective_url, store, prefix, fetcher=fetcher)
         for raw in extracted["assets"]:
             candidate = urljoin(effective_url, raw)
             if _allowed(candidate, host) and permitted(candidate):

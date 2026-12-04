@@ -1463,6 +1463,32 @@ async def test_visual_only_browser_accepts_public_nonce_and_csrf_but_not_passwor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["application/xhtml+xml", None])
+async def test_visual_only_html_navigation_masks_public_metadata_for_accepted_mime(
+        content_type):
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    headers = {"content-type": content_type} if content_type else {}
+    public_html = b'<script data-csrf="public-csrf-123456"></script>'
+    route = _BrowserRoute([_BrowserResponse(200, headers, public_html)],
+                          context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, visual_only=True)
+    await guard.handle(route)
+    assert route.fulfilled and not route.aborted
+    assert b"public-csrf-123456" not in route.fulfilled["body"]
+
+    reused = _BrowserRoute([_BrowserResponse(200, headers,
+                                            public_html + b'<p>public-csrf-123456</p>')],
+                           context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=reused.fetch, visual_only=True)
+    await guard.handle(reused)
+    assert reused.aborted and reused.fulfilled is None and guard.sensitive_resource
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("css_first", [False, True])
 async def test_visual_only_browser_withholds_masked_value_reused_in_css(css_first):
     context = _BrowserContext()
@@ -1856,12 +1882,37 @@ async def test_token_html_skips_archive_but_attempts_visual_capture(tmp_path, mo
 
     monkeypatch.setattr(evidence_capture, "capture_browser", fake_capture)
     store = EvidenceStore(tmp_path / "evidence")
-    await capture_host("https://example.com/", Fetcher(), store,
+    fetcher = Fetcher()
+    await capture_host("https://example.com/", fetcher, store,
                        depth=0, max_assets=0)
     assert calls and calls[0][0] == "https://example.com/"
     assert calls[0][1]["visual_only"] is True
+    assert calls[0][1]["fetcher"] is fetcher
     assert not list(store.root.rglob("server.html"))
     assert "HTML omitted for sensitive content: https://example.com/" in store.errors
+
+
+@pytest.mark.asyncio
+async def test_sensitive_page_with_generic_fetcher_never_creates_live_browser_client(
+        tmp_path, monkeypatch):
+    from teardown.http_client import FetchResponse
+    from teardown import evidence_browser
+
+    class Fetcher:
+        async def get(self, url, **kwargs):
+            return FetchResponse(url=url, final_url=url,
+                                 status=404 if url.endswith("robots.txt") else 200,
+                                 headers={"content-type": "text/html"},
+                                 text='<script nonce="public-nonce-123456"></script>')
+
+    def unexpected_client(**kwargs):
+        raise AssertionError("live browser transport must not be created")
+
+    monkeypatch.setattr(evidence_browser, "HttpClient", unexpected_client)
+    store = EvidenceStore(tmp_path / "evidence")
+    await capture_host("https://example.com/", Fetcher(), store, depth=0, max_assets=0)
+    assert "Chromium capture omitted: browser fetch unavailable" in store.errors
+    assert not list(store.root.rglob("*.png"))
 
 
 @pytest.mark.asyncio
