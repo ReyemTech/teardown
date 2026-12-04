@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-SCHEMA_VERSION = "1.7"
+SCHEMA_VERSION = "1.8"
 
 
 class Severity(str, Enum):
@@ -247,6 +247,7 @@ class EvidenceInfo:
     response_count: int = 0
     omitted_count: int = 0
     errors: list[str] = field(default_factory=list)
+    visual_captures: dict[str, dict[str, str | int]] = field(default_factory=dict)
     content_sha256: str | None = None
     dns_sha256: str | None = None
     certificate_sha256: str | None = None

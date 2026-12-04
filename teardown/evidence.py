@@ -49,6 +49,44 @@ _MAX_ENTITY_PASSES = 4
 _MAX_ENTITY_INSPECTION_BYTES = 8_000_000
 _ENTITY_CANDIDATE = re.compile(r"&(?:\#[xX][0-9a-fA-F]+|\#[0-9]+|[a-zA-Z][a-zA-Z0-9]+);?")
 _CREDENTIAL_AUTOCOMPLETE = {"current-password", "new-password", "one-time-code"}
+_PUBLIC_VISUAL_TAG = re.compile(rb"<(?:script|style|meta)\b(?:\"[^\"]*\"|'[^']*'|[^'\">])*>", re.I | re.S)
+_PUBLIC_VISUAL_B64 = rb"[A-Za-z0-9_+./-]{8,256}={0,2}"
+_PUBLIC_VISUAL_VALUE = (rb"(?:\"" + _PUBLIC_VISUAL_B64 + rb"\"|'" + _PUBLIC_VISUAL_B64
+                        + rb"'|" + _PUBLIC_VISUAL_B64 + rb"(?=[\s>]))")
+_NONCE_ATTRIBUTE = re.compile(rb"\snonce\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
+_CSRF_ATTRIBUTE = re.compile(rb"\sdata-csrf\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
+_CSRF_META_NAME = re.compile(rb"\sname\s*=\s*(?:\"csrf-token\"|'csrf-token')", re.I)
+_CONTENT_ATTRIBUTE = re.compile(rb"\scontent\s*=\s*" + _PUBLIC_VISUAL_VALUE, re.I)
+_MAX_MASKED_VISUAL_VALUES = 64
+_JS_HIGH_RISK_ASSIGNMENT = re.compile(
+    rb"(?i)(?:api[_-]?key|(?:client|private)[_-]?secret|secret|password|"
+    rb"authorization|bearer|private[_-]?key|session[_-]?id|credential|nonce)\s*[:=]\s*"
+    rb"[^\s,;<>]{4,}"
+)
+# Screen long numeric-looking auth values without depending on JavaScript number grammar.
+_JS_NUMERIC_START = rb"(?P<numeric>[+-]?(?:[0-9]|\.[0-9]))"
+_JS_NUMERIC_TOKEN_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.$"
+# Template literals may span lines and contain escaped backticks. Treat a
+# direct auth-field assignment to one as sensitive before Chromium executes it.
+_JS_TEMPLATE_LITERAL = rb"`(?:\\[\s\S]|[^`\\]){4,}`"
+_JS_VISUAL_LITERAL = (
+    rb"(?:\"[^\"\r\n]{4,}\"|'[^'\r\n]{4,}'|" + _JS_TEMPLATE_LITERAL + rb"|"
+    + _JS_NUMERIC_START + rb")"
+)
+# Grouping parentheses and comments may precede a literal without changing its value.
+_JS_VISUAL_GAP = rb"(?:\s|/\*(?:[^*]|\*(?!/))*\*/|//[^\r\n]*(?:\r\n|\r|\n))*"
+_JS_VISUAL_VALUE = _JS_VISUAL_GAP + rb"(?:\(" + _JS_VISUAL_GAP + rb")*" + _JS_VISUAL_LITERAL
+_JS_LITERAL_TOKEN = re.compile(
+    rb"(?i)(?:token|(?:access|refresh|id)[_-]?token|csrf|nonce|ticket|assertion|"
+    rb"samlresponse)\s*[:=]" + _JS_VISUAL_VALUE
+)
+_JS_AUTH_FLOW_LITERAL = re.compile(
+    rb"(?i)(?:(?<![A-Za-z0-9_$])(?:code|state)|"
+    rb"(?:auth|oauth|authorization|login|sso|session|access|verification|"
+    rb"mfa|otp|reset|onetime|recovery|oidc|saml|refresh)[_-]?(?:code|state))"
+    rb"\s*[:=]" + _JS_VISUAL_VALUE
+)
+_JS_JWT = re.compile(rb"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}")
 
 
 class _CredentialInputParser(HTMLParser):
@@ -198,6 +236,102 @@ def contains_secret(data: bytes, *, content_type: str = "", text_hint: bool = Fa
     return False
 
 
+def _long_numeric_looking(data: bytes, start: int) -> bool:
+    """Count only the token; operators end it except an exponent sign."""
+    for index in range(start, min(start + 4, len(data))):
+        char = data[index]
+        if char in _JS_NUMERIC_TOKEN_CHARS:
+            continue
+        if char in b"+-" and (index == start or data[index - 1] in b"eE"):
+            continue
+        return False
+    return len(data) - start >= 4
+
+
+def mask_public_visual_metadata(data: bytes, *, removed_values: set[bytes] | None = None) -> bytes:
+    """Replace only allowlisted HTML metadata before visual rendering."""
+    def mask_attribute(match: re.Match[bytes], replacement: bytes) -> bytes:
+        value = match.group().split(b"=", 1)[1].strip().strip(b"\"'")
+        if contains_secret(value):
+            return match.group()
+        if removed_values is not None:
+            removed_values.add(value)
+            if len(removed_values) > _MAX_MASKED_VISUAL_VALUES:
+                raise ValueError("masked visual metadata budget exceeded")
+        return replacement
+
+    def mask_public_metadata(match: re.Match[bytes]) -> bytes:
+        tag = match.group()
+        name = tag[1:].split(None, 1)[0].split(b">", 1)[0].lower()
+        if name in {b"script", b"style"}:
+            tag = _NONCE_ATTRIBUTE.sub(lambda item: mask_attribute(
+                item, b' data-teardown-public="omitted"'), tag)
+        if name == b"script":
+            tag = _CSRF_ATTRIBUTE.sub(lambda item: mask_attribute(
+                item, b' data-teardown-public="omitted"'), tag)
+        if name == b"meta" and _CSRF_META_NAME.search(tag):
+            tag = _CONTENT_ATTRIBUTE.sub(lambda item: mask_attribute(
+                item, b' content="omitted"'), tag)
+        return tag
+
+    return _PUBLIC_VISUAL_TAG.sub(mask_public_metadata, data)
+
+
+def exposes_masked_visual_metadata(data: bytes, values: set[bytes], *,
+                                   content_type: str = "") -> bool:
+    """Fail closed if a removed value remains in bounded renderable material."""
+    if not values:
+        return False
+    if len(data) > _MAX_ENTITY_INSPECTION_BYTES:
+        return True
+    try:
+        decoded = data.decode(_text_encoding(data, content_type) or "utf-8", errors="strict")
+    except (LookupError, UnicodeError):
+        return True
+    normalized = _normalize_entities(decoded)
+    if normalized is None:
+        return True
+    return any(value.decode("ascii") in normalized for value in values)
+
+
+def contains_visual_secret(data: bytes, *, content_type: str = "") -> bool:
+    """Screen in-memory HTML for visual capture without relaxing archive screening."""
+    if "javascript" in content_type.lower():
+        if len(data) > 4_000_000:
+            return True
+        try:
+            text = data.decode(_text_encoding(data, content_type) or "utf-8", errors="strict")
+        except (LookupError, UnicodeError):
+            return True
+        if "\x00" in text:
+            return True
+        normalized = text.encode("utf-8")
+        if (_QUOTED_CREDENTIAL.search(normalized) or _KNOWN_TOKENS.search(normalized)
+                or _BEARER.search(normalized) or _URI_PASSWORD.search(normalized)
+                or _JS_HIGH_RISK_ASSIGNMENT.search(normalized)
+                or _JS_JWT.search(normalized)):
+            return True
+        for pattern in (_JS_LITERAL_TOKEN, _JS_AUTH_FLOW_LITERAL):
+            for match in pattern.finditer(normalized):
+                numeric_start = match.start("numeric")
+                if numeric_start < 0 or _long_numeric_looking(normalized, numeric_start):
+                    return True
+        from .collectors.html_js import detect_secret_leaks
+        return any(leak.type not in {"ga_measurement_id", "stripe_pk"}
+                   for leak in detect_secret_leaks(text, ""))
+    if "html" not in content_type.lower():
+        return contains_secret(data, content_type=content_type)
+
+    removed_values: set[bytes] = set()
+    try:
+        screened = mask_public_visual_metadata(data, removed_values=removed_values)
+    except ValueError:
+        return True
+    return (exposes_masked_visual_metadata(screened, removed_values,
+                                           content_type=content_type)
+            or contains_secret(screened, content_type=content_type))
+
+
 def timestamp_request(sha256_hex: str) -> bytes:
     """Build an offline RFC 3161 TimeStampReq for a manifest digest."""
     digest = bytes.fromhex(sha256_hex)
@@ -224,11 +358,66 @@ class EvidenceStore:
         self.files: list[dict[str, Any]] = []
         self.responses: list[dict[str, Any]] = []
         self.errors: list[str] = []
+        self.visual_captures: dict[str, dict[str, str | int]] = {}
         self.omitted_count = 0
         self.unlisted_response_count = 0
         self._warc = io.BytesIO()
         self._warc_bytes = 0
         self.captured_at = datetime.now(timezone.utc).isoformat()
+
+    def note_visual_capture(self, host: str, *, attempted: bool, enabled: bool) -> None:
+        """Summarize retained visual files for one host without exposing page data."""
+        prefix = f"hosts/{host}/pages/"
+        visual_names = {"desktop.png", "mobile.png", "page.pdf"}
+        visual_files = [item for item in self.files
+                        if item["path"].startswith(prefix)
+                        and Path(item["path"]).name in visual_names]
+        paths = [item["path"] for item in visual_files if item["state"] == "stored"]
+        omissions = [item for item in visual_files if item["state"] != "stored"]
+        by_page: dict[str, set[str]] = {}
+        for path in paths:
+            by_page.setdefault(str(Path(path).parent), set()).add(Path(path).name)
+        issues = [error for error in self.errors
+                  if (error.endswith(f": {host}") and error.startswith("Browser artifacts omitted"))
+                  or error.startswith(f"Chromium capture failed for {host}:")
+                  or error.startswith(f"Playwright unavailable for {host}:")
+                  or error == f"Visual files removed to fit ZIP byte budget: {host}"]
+        zip_budget_issue = f"Visual files removed to fit ZIP byte budget: {host}"
+        file_budget_omission = any(item["state"] == "omitted-budget" for item in omissions)
+        if not enabled:
+            state, reason = "disabled", "browser capture disabled"
+        elif (by_page and not issues and not omissions
+              and all(names == visual_names for names in by_page.values())):
+            state, reason = "saved", ""
+        elif paths:
+            state = "partial"
+            if zip_budget_issue in issues:
+                reason = zip_budget_issue
+            elif file_budget_omission:
+                reason = "some visual files omitted by byte budget"
+            else:
+                reason = issues[-1] if issues else "some visual files were withheld"
+        elif not attempted:
+            state, reason = "omitted", "no eligible HTML page"
+        else:
+            if issues:
+                reason = issues[-1]
+            elif file_budget_omission:
+                reason = "visual files omitted by byte budget"
+            else:
+                reason = "browser capture withheld"
+            if (reason.startswith("Visual files removed to fit ZIP byte budget")
+                    or reason == "visual files omitted by byte budget"):
+                state = "omitted-budget"
+            elif any(word in reason for word in ("sensitive", "credential")):
+                state = "withheld-sensitive"
+            elif "unavailable" in reason:
+                state = "unavailable"
+            elif issues:
+                state = "failed"
+            else:
+                state = "omitted"
+        self.visual_captures[host] = {"state": state, "files": len(paths), "reason": reason}
 
     def save_bytes(self, name: str, data: bytes, *, source_url: str | None = None,
                    sanitize: bool = True, safety_note: str | None = None) -> str | None:
@@ -268,6 +457,15 @@ class EvidenceStore:
                            "size": len(data), "state": "stored",
                            "safety_note": safety_note or "pattern-screened"})
         return name
+
+    def omit_file(self, name: str, *, source_url: str | None = None,
+                  state: str = "omitted-visual-only") -> None:
+        path = Path(name)
+        if path.is_absolute() or ".." in path.parts or not path.parts:
+            raise ValueError("unsafe evidence filename")
+        self.files.append({"path": name, "source_url": (safe_url(source_url) or "")[:2048],
+                           "state": state})
+        self.omitted_count += 1
 
     def record_http(self, url: str, method: str, status: int, headers: dict[str, str],
                     raw_body: bytes, *, truncated: bool = False,
@@ -385,6 +583,7 @@ class EvidenceStore:
         while True:
             manifest = {"schema": 1, "captured_at": self.captured_at,
                         "files": self.files, "responses": self.responses,
+                        "visual_captures": self.visual_captures,
                         "errors": sorted(set(self.errors)), "max_bytes": self.max_bytes,
                         "omitted_count": self.omitted_count,
                         "unlisted_response_count": self.unlisted_response_count}
@@ -415,6 +614,11 @@ class EvidenceStore:
                     response["body_state"] = "omitted-package-budget"
                     response["stored_sha256"] = None
                     response["stored_size"] = 0
+            elif Path(item["path"]).name in {"desktop.png", "mobile.png", "page.pdf"}:
+                for host in self.visual_captures:
+                    if item["path"].startswith(f"hosts/{host}/pages/"):
+                        self.errors.append(f"Visual files removed to fit ZIP byte budget: {host}")
+                        self.note_visual_capture(host, attempted=True, enabled=True)
         manifest_path.write_bytes(manifest_bytes)
         os.chmod(manifest_path, 0o600)
         bundle.write_bytes(package.getvalue())
@@ -423,4 +627,5 @@ class EvidenceStore:
                             manifest_sha256=_sha(manifest_bytes), bundle_sha256=_sha(bundle.read_bytes()),
                             file_count=sum(item["state"] == "stored" for item in self.files),
                             response_count=len(self.responses), omitted_count=self.omitted_count,
-                            errors=sorted(set(self.errors)))
+                            errors=sorted(set(self.errors)),
+                            visual_captures=dict(self.visual_captures))

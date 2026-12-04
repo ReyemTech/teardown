@@ -5,14 +5,16 @@ import asyncio
 import time
 import hashlib
 import gzip
+import base64
 import sys
+from io import StringIO
 from types import SimpleNamespace
 import zipfile
 
 import httpx
 import pytest
 
-from teardown.evidence import EvidenceStore, contains_secret, timestamp_request
+from teardown.evidence import EvidenceStore, contains_secret, contains_visual_secret, timestamp_request
 from teardown.evidence_capture import _allowed, capture_host
 from teardown.evidence_browser import (BrowserRequestGuard, browser_request_allowed,
                                        capture_browser, resolve_browser_navigation,
@@ -20,9 +22,11 @@ from teardown.evidence_browser import (BrowserRequestGuard, browser_request_allo
 from teardown.evidence_extract import extract_page
 from teardown.diff import diff_results
 from teardown.http_client import HttpClient
-from teardown.models import HostTeardown
+from teardown.models import HostTeardown, ScanResult
 from teardown.network import evidence_network_snapshot
+from teardown.render import render_markdown
 from teardown.safety import safe_url
+from teardown.terminal import CliReporter
 
 
 def test_store_records_hashes_and_omits_sensitive_body(tmp_path):
@@ -48,6 +52,240 @@ def test_store_records_hashes_and_omits_sensitive_body(tmp_path):
         records = list(ArchiveIterator(stream))
     assert [record.rec_type for record in records] == ["request", "response", "request", "response"]
     assert info.manifest_sha256
+
+
+def test_visual_capture_status_distinguishes_sensitive_and_unavailable(tmp_path):
+    store = EvidenceStore(tmp_path / "evidence")
+    store.errors.append("Browser artifacts omitted for sensitive frame: example.com")
+    store.note_visual_capture("example.com", attempted=True, enabled=True)
+    assert store.visual_captures["example.com"]["state"] == "withheld-sensitive"
+
+    store.errors.append("Chromium capture failed for other.example: RuntimeError")
+    store.note_visual_capture("other.example", attempted=True, enabled=True)
+    assert store.visual_captures["other.example"]["state"] == "failed"
+
+    store.errors.append("Browser artifacts omitted for WebSocket routing unavailable: offline.example")
+    store.note_visual_capture("offline.example", attempted=True, enabled=True)
+    assert store.visual_captures["offline.example"]["state"] == "unavailable"
+    assert "WebSocket routing unavailable" in store.visual_captures["offline.example"]["reason"]
+
+    store.errors.append("Visual files removed to fit ZIP byte budget: budget.example")
+    store.note_visual_capture("budget.example", attempted=True, enabled=True)
+    assert store.visual_captures["budget.example"]["state"] == "omitted-budget"
+
+
+@pytest.mark.parametrize("issue", [
+    "Browser artifacts omitted for sensitive frame: example.com",
+    "Visual files removed to fit ZIP byte budget: example.com",
+])
+def test_visual_capture_status_is_partial_when_another_page_is_withheld(tmp_path, issue):
+    store = EvidenceStore(tmp_path / "evidence")
+    for name in ("desktop.png", "mobile.png", "page.pdf"):
+        store.save_bytes(f"hosts/example.com/pages/00-home/{name}", b"visual", sanitize=False)
+    store.errors.append(issue)
+    store.note_visual_capture("example.com", attempted=True, enabled=True)
+    assert store.visual_captures["example.com"]["state"] == "partial"
+    assert store.visual_captures["example.com"]["reason"] == issue
+
+
+def test_visual_capture_status_is_partial_when_another_page_hits_file_budget(tmp_path):
+    store = EvidenceStore(tmp_path / "evidence")
+    for name in ("desktop.png", "mobile.png", "page.pdf"):
+        store.save_bytes(f"hosts/example.com/pages/00-home/{name}", b"visual", sanitize=False)
+    store.omit_file("hosts/example.com/pages/01-about/desktop.png", state="omitted-budget")
+    store.note_visual_capture("example.com", attempted=True, enabled=True)
+    assert store.visual_captures["example.com"]["state"] == "partial"
+    assert "budget" in store.visual_captures["example.com"]["reason"]
+
+
+def test_visual_capture_status_reports_budget_when_all_visual_files_are_omitted(tmp_path):
+    store = EvidenceStore(tmp_path / "evidence", max_bytes=1_000_000)
+    oversized = b"x" * (store.payload_limit + 1)
+    for name in ("desktop.png", "mobile.png", "page.pdf"):
+        assert store.save_bytes(f"hosts/example.com/pages/00-home/{name}", oversized,
+                                sanitize=False) is None
+    assert {item["state"] for item in store.files} == {"omitted-budget"}
+    store.note_visual_capture("example.com", attempted=True, enabled=True)
+    assert store.visual_captures["example.com"]["state"] == "omitted-budget"
+    assert "budget" in store.visual_captures["example.com"]["reason"]
+
+
+@pytest.mark.parametrize("attribute", ["nonce", "data-csrf"])
+@pytest.mark.parametrize("value", [
+    '"password=real-secret-123456"',
+    'password=real-secret-123456',
+    '"sk_live_1234567890abcdef"',
+])
+def test_visual_screen_never_masks_credentials_inside_public_attributes(attribute, value):
+    markup = f'<script {attribute}={value}></script>'.encode()
+    assert contains_visual_secret(markup, content_type="text/html")
+
+
+@pytest.mark.parametrize("visible", [
+    b'<p>private-csrf-123456</p>',
+    b'<style>p::before {content:"private-csrf-123456"}</style>',
+    b'<p>private-csrf-12345&#54;</p>',
+])
+def test_visual_screen_withholds_metadata_value_reused_in_renderable_markup(visible):
+    markup = b'<script data-csrf="private-csrf-123456"></script>' + visible
+    assert contains_visual_secret(markup, content_type="text/html")
+
+
+@pytest.mark.parametrize("body,expected", [
+    (b'function f(){nonce="style_nonce";this.State=nextState;token=state.token;Code=someCode}', True),
+    (b'const userState="ready";trackingCode=nextCode;nonce="style_nonce"', True),
+    (b'token="actual-secret-value"', True),
+    (b'const config={"token":"actual-secret-value"}', True),
+    (b'api_key=realSecretValue', True),
+    (b'const userPassword="correct-horse-battery-staple";document.body.textContent=userPassword', True),
+    (b'const operatorApiKey="real-secret-value"', True),
+    (b'const userToken="actual-secret-value"', True),
+    (b'const ticket="ST-0123456789abcdefgh";document.body.textContent=ticket', True),
+    (b'const sessionTicket="ST-0123456789abcdefgh"', True),
+    (b'const assertion="signed-assertion-value"', True),
+    (b'const signedAssertion="signed-assertion-value"', True),
+    (b'const samlResponse="signed-saml-response"', True),
+    (b'const code="authorization-code-value"', True),
+    (b'const state="authorization-state-value"', True),
+    (b'const authCode="authorization-code-value"', True),
+    (b'const oauthState="authorization-state-value"', True),
+    (b'const loginCode="authorization-code-value"', True),
+    (b'const ssoCode="authorization-code-value"', True),
+    (b'const sessionState="authorization-state-value"', True),
+    (b'const verificationCode="one-time-verification-value"', True),
+    (b'const recoveryCode="account-recovery-value"', True),
+    (b'const code=123456;document.body.textContent=code', True),
+    (b'const token=123456;document.body.textContent=token', True),
+    (b'const loginCode=123456', True),
+    (b'const authCode=1234', True),
+    (b'const verificationCode=123456', True),
+    (b'const code=1_234_56', True),
+    (b'const code=0x123456', True),
+    (b'const token=0b101010', True),
+    (b'const state=0o123456', True),
+    (b'const code=1234n', True),
+    (b'const token=0xABCDn', True),
+    (b'const code=1e123', True),
+    (b'const code=1.2e34', True),
+    (b'const code=1.2e+34', True),
+    (b'const code=12.3e4', True),
+    (b'const code=.123e45', True),
+    (b'const code=-.123e45', True),
+    (b'const token=+1234', True),
+    (b'const code=-123456', True),
+    (b'const state=1.234', True),
+    (b'const oauthState=123456', True),
+    (b'const sessionTicket=123456', True),
+    (b'const samlResponse=123456', True),
+    (b'const code=42;const state=nextState', False),
+    (b'const code=123456next;const token=123456_more', True),
+    (b'const code=0x123456next;const state=1e123_more', True),
+    (b'const state=0xFF', True),
+    (b'const state=0xF;const code=1e2', False),
+    (b'const state=-1;const code=1.2', False),
+    (b'const state=42;const code=123;const token=nextToken', False),
+    (b'const state=0||nextState', False),
+    (b'const code=200||fallback', False),
+    (b'const token=1&&nextToken', False),
+    (b'const state=0?foo:bar', False),
+    (b'const code=1+nextCode', False),
+    (b'const state=.1??nextState', False),
+    (b'const unrelatedValue=123456', False),
+    (b'const userState="ready"', False),
+    (b'const welcome=`Hello\nworld`;document.body.textContent=welcome', False),
+    (b'const key="sk_live_1234567890abcdef"', True),
+])
+def test_visual_js_screen_allows_minified_code_but_blocks_credentials(body, expected):
+    assert contains_visual_secret(body, content_type="application/javascript") is expected
+
+
+@pytest.mark.parametrize("body,expected", [
+    (b'const ticket=("ST-0123456789abcdefgh");document.body.textContent=ticket', True),
+    (b'const token = ( ( "actual-secret-value" ) )', True),
+    (b'const code=(\'authorization-code-value\')', True),
+    (b'const code=(123456);document.body.textContent=code', True),
+    (b'const token = ((0x123456))', True),
+    (b'const token=(/*comment*/"authorization-code-value")', True),
+    (b'const code=(// comment\n"authorization-code-value")', True),
+    (b'const ticket=/* before */(/* slash / inside */("ST-0123456789abcdefgh"))', True),
+    (b'const token=(/*comment*/123456)', True),
+    (b'const code=(200||fallback)', False),
+    (b'const token=((1&&nextToken))', False),
+    (b'const code = (nextCode)', False),
+    (b'const code=(/*comment*/ nextCode)', False),
+    (b'const code=(// comment\n200||fallback)', False),
+])
+def test_visual_js_screen_handles_parenthesized_auth_literals(body, expected):
+    assert contains_visual_secret(body, content_type="application/javascript") is expected
+
+
+@pytest.mark.parametrize("body", [
+    b'const ticket=`\nST-0123456789abcdefgh\n`;document.body.textContent=ticket',
+    b'const token=(/* public */ `prefix-${secretValue}\n`)',
+    b'const ticket=`\\`ST-0123456789abcdefgh`',
+])
+def test_visual_js_screen_blocks_multiline_auth_templates(body):
+    assert contains_visual_secret(body, content_type="application/javascript")
+
+
+@pytest.mark.parametrize("js", [
+    b'const nonce="private-value-123456";ctx.fillText(nonce,10,10)',
+    b'const nonce=/* generated */("private-value-123456");ctx.fillText(nonce,10,10)',
+])
+def test_visual_js_screen_blocks_nonce_before_canvas_renders_it(js):
+    assert contains_visual_secret(js, content_type="application/javascript")
+
+
+@pytest.mark.parametrize("body,content_type", [
+    ('password="correct-horse-battery-staple"'.encode("utf-16"), "application/javascript"),
+    ('token="actual-secret-value"'.encode("utf-16-le"),
+     "application/javascript; charset=utf-16-le"),
+])
+def test_visual_js_screen_catches_utf16_credentials(body, content_type):
+    assert contains_visual_secret(body, content_type=content_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["application/javascript", "application/x-javascript"])
+async def test_visual_only_browser_guard_keeps_safe_js_out_of_archive(tmp_path, content_type):
+    js = b'function f(){this.State=nextState;token=state.token;Code=someCode}'
+    store = EvidenceStore(tmp_path / "evidence")
+    store.record_http("https://example.com/app.js", "GET", 200,
+                      {"content-type": "application/javascript"}, js)
+    assert store.responses[-1]["body_state"] == "omitted-sensitive"
+    context = _BrowserContext()
+    route = _BrowserRoute([_BrowserResponse(200, {"content-type": content_type}, js)],
+                          context, _BrowserRequest(url="https://example.com/app.js"))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, visual_only=True)
+    await guard.handle(route)
+    assert route.fulfilled and not route.aborted and not guard.incomplete
+
+
+@pytest.mark.asyncio
+async def test_visual_only_browser_guard_blocks_multiline_ticket_template(tmp_path):
+    js = b'const ticket=`\nST-0123456789abcdefgh\n`;document.body.textContent=ticket'
+    store = EvidenceStore(tmp_path / "evidence")
+    context = _BrowserContext()
+    route = _BrowserRoute([_BrowserResponse(200, {"content-type": "application/javascript"}, js)],
+                          context, _BrowserRequest(url="https://example.com/app.js"))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, visual_only=True)
+    await guard.handle(route)
+    assert route.aborted and not route.fulfilled and guard.sensitive_resource
+
+
+@pytest.mark.asyncio
+async def test_visual_only_browser_guard_blocks_nonce_canvas_script(tmp_path):
+    js = b'const nonce="private-value-123456";ctx.fillText(nonce,10,10)'
+    store = EvidenceStore(tmp_path / "evidence")
+    context = _BrowserContext()
+    route = _BrowserRoute([_BrowserResponse(200, {"content-type": "application/javascript"}, js)],
+                          context, _BrowserRequest(url="https://example.com/app.js"))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, visual_only=True)
+    await guard.handle(route)
+    assert route.aborted and not route.fulfilled and guard.sensitive_resource
 
 
 def test_quoted_json_password_is_omitted_from_all_evidence(tmp_path):
@@ -641,19 +879,24 @@ async def test_browser_guard_allows_concurrent_bounded_fetches():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("visual_only", [False, True])
 @pytest.mark.parametrize("redirect_timing", [None, "navigation", "screenshot"])
 @pytest.mark.parametrize("rendered_password", [False, True, "mobile", "late", "autocomplete", "shadow", "iframe", "iframe_text", "iframe_late", "iframe_shadow_text", "iframe_shadow_late"])
 async def test_browser_context_guards_popup_first_request_before_navigation(
-        tmp_path, monkeypatch, redirect_timing, rendered_password):
+        tmp_path, monkeypatch, redirect_timing, rendered_password, visual_only):
     store = EvidenceStore(tmp_path / "evidence")
     fetched = []
+    public_html = ('<script nonce="public-nonce-123456" '
+                   'data-csrf="public-csrf-123456">void 0</script>')
+    sanitized_public_html = '<script data-teardown-public="omitted">void 0</script>'
 
     class Client:
         async def browser_fetch_one(self, method, url, **kwargs):
             fetched.append(url)
             if url.endswith("/css/site.css"):
                 return _BrowserResponse(302, {"location": "/styles/site.css"})
-            return _BrowserResponse(200, {"content-type": "text/html"}, b"<h1>Public</h1>")
+            body = public_html.encode() if visual_only else b"<h1>Public</h1>"
+            return _BrowserResponse(200, {"content-type": "text/html"}, body)
 
     class Frame:
         async def evaluate(self, expression):
@@ -664,7 +907,7 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
                         and (rendered_password == "iframe_shadow_text"
                              or (rendered_password == "iframe_shadow_late" and page.late))):
                     return '<p>Public</p><pre>password: correct-horse-battery-staple</pre>'
-                return "<p>Public</p>"
+                return sanitized_public_html if visual_only else "<p>Public</p>"
             return (rendered_password == "iframe" and "querySelectorAll('*')" in expression
                     and "node.autocomplete" in expression and "shadowRoot" in expression)
 
@@ -712,7 +955,9 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
 
         async def evaluate(self, expression):
             if "document.documentElement.outerHTML" in expression:
-                return "<h1>Public</h1>"
+                if visual_only and "shadowRoot.innerHTML" not in expression:
+                    return "<h1>Public</h1>"
+                return sanitized_public_html if visual_only else "<h1>Public</h1>"
             if "querySelectorAll('*')" in expression:
                 return (rendered_password is True
                         or (rendered_password == "mobile" and self.mobile)
@@ -762,13 +1007,16 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
             return Page(self)
 
         async def new_cdp_session(self, page):
-            return SimpleNamespace(send=lambda *args: asyncio.sleep(0, result={"data": "mhtml"}))
+            # Encoded MIME parts can hide raw tokens from the archive screen.
+            data = base64.b64encode(public_html.encode()).decode() if visual_only else "mhtml"
+            return SimpleNamespace(send=lambda *args: asyncio.sleep(0, result={"data": data}))
 
     context = Context()
     page = None
 
     class Browser:
         async def new_context(self, **kwargs):
+            assert kwargs["java_script_enabled"] is not visual_only
             return context
 
         async def close(self):
@@ -784,7 +1032,8 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
 
     monkeypatch.setitem(sys.modules, "playwright.async_api",
                         SimpleNamespace(async_playwright=lambda: Playwright()))
-    await capture_browser("https://example.com/", store, "browser", fetcher=Client())
+    await capture_browser("https://example.com/", store, "browser", fetcher=Client(),
+                          visual_only=visual_only)
     assert context.popup_route is not None
     assert context.popup_route.aborted
     assert context.socket.closed
@@ -807,7 +1056,217 @@ async def test_browser_context_guards_popup_first_request_before_navigation(
         assert f"Browser artifacts omitted for {reason}: example.com" in store.errors
     else:
         assert fetched == ["https://example.com/"]
-        assert (store.root / "browser/rendered.html").exists()
+        assert (store.root / "browser/desktop.png").exists()
+        assert (store.root / "browser/mobile.png").exists()
+        assert (store.root / "browser/page.pdf").exists()
+        assert (store.root / "browser/rendered.html").exists() is not visual_only
+        assert (store.root / "browser/page.mhtml").exists() is not visual_only
+        if visual_only:
+            assert {item["path"] for item in store.files if item["state"] == "omitted-visual-only"} == {
+                "browser/rendered.html", "browser/page.mhtml"}
+
+
+@pytest.mark.asyncio
+async def test_blocked_sensitive_main_navigation_is_reported_as_withheld(tmp_path, monkeypatch):
+    store = EvidenceStore(tmp_path / "evidence")
+
+    class Client:
+        def __init__(self):
+            self.calls = 0
+
+        async def browser_fetch_one(self, method, url, **kwargs):
+            self.calls += 1
+            body = (b"<p>Public</p>" if self.calls == 1
+                    else b"<p>password=private-value-123456</p>")
+            return _BrowserResponse(200, {"content-type": "text/html"}, body)
+
+    class Page:
+        def __init__(self, context):
+            self.context = context
+
+        async def goto(self, url, **kwargs):
+            route = _BrowserRoute([], self.context, _BrowserRequest(url, navigation=True))
+            await self.context.handler(route)
+            assert route.aborted and not route.fulfilled
+            raise RuntimeError("navigation aborted")
+
+    class Context(_BrowserContext):
+        async def route(self, pattern, handler):
+            self.handler = handler
+
+        async def route_web_socket(self, pattern, handler):
+            pass
+
+        async def new_page(self):
+            return Page(self)
+
+    class Browser:
+        async def new_context(self, **kwargs):
+            return Context()
+
+        async def close(self):
+            pass
+
+    class Playwright:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kwargs:
+                                   asyncio.sleep(0, result=Browser())))
+
+        async def __aexit__(self, *args):
+            pass
+
+    monkeypatch.setitem(sys.modules, "playwright.async_api",
+                        SimpleNamespace(async_playwright=lambda: Playwright()))
+    await capture_browser("https://example.com/", store, "browser", fetcher=Client(),
+                          visual_only=True)
+    store.note_visual_capture("example.com", attempted=True, enabled=True)
+    assert store.visual_captures["example.com"]["state"] == "withheld-sensitive"
+    assert "Browser artifacts omitted for sensitive resource: example.com" in store.errors
+    assert not list((store.root / "browser").glob("*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsanitized_rendered_markup", [None, "frame", "top", "blocked_iframe",
+                                                         "late_text"])
+async def test_visual_only_static_capture_disables_canvas_script(
+        tmp_path, monkeypatch, unsanitized_rendered_markup):
+    html = ('<style>script {display:block}'
+            'script::before {content:attr(nonce)}'
+            'script::after {content:attr(data-csrf)}'
+            'meta {display:block} meta::before {content:attr(content)}</style>'
+            '<meta name="csrf-token" content="public-meta-123456">'
+            '<h1>Public</h1><script nonce="public-nonce-123456" '
+            'data-csrf="public-csrf-123456">'
+            'const painted=atob("cHJpdmF0ZS12YWx1ZQ==");ctx.fillText(painted,10,10)'
+            '</script>')
+    embedded_html = ('<style>script::after {content:attr(data-csrf)}</style>'
+                     '<script data-csrf="private-csrf-123456">void 0</script>')
+    if unsanitized_rendered_markup == "frame":
+        html += ('<iframe src="data:text/html;base64,'
+                 + base64.b64encode(embedded_html.encode()).decode() + '"></iframe>')
+    elif unsanitized_rendered_markup == "blocked_iframe":
+        html += '<iframe src="/frame"></iframe>'
+    assert contains_secret(html.encode(), content_type="text/html")
+    assert not contains_visual_secret(html.encode(), content_type="text/html")
+    store = EvidenceStore(tmp_path / "evidence")
+
+    class Client:
+        async def browser_fetch_one(self, method, url, **kwargs):
+            return _BrowserResponse(200, {"content-type": "text/html"}, html.encode())
+
+    class Page:
+        def __init__(self, context):
+            self.context = context
+            self.frames = [self, Frame()] if unsanitized_rendered_markup == "frame" else [self]
+            self.markup_reads = 0
+
+        async def goto(self, url, **kwargs):
+            route = _BrowserRoute([], self.context, _BrowserRequest(url, navigation=True))
+            await self.context.handler(route)
+            assert route.fulfilled and not route.aborted
+            self.rendered_html = route.fulfilled["body"].decode()
+            if unsanitized_rendered_markup == "blocked_iframe":
+                frame_url = "https://example.com/frame"
+                self.context.cookie_urls.add(frame_url)
+                frame_route = _BrowserRoute([], self.context,
+                                            _BrowserRequest(frame_url, navigation=True))
+                await self.context.handler(frame_route)
+                assert frame_route.aborted and frame_route.fulfilled is None
+            if self.context.java_script_enabled:
+                self.context.canvas_script_executions += 1
+
+        async def wait_for_timeout(self, ms):
+            pass
+
+        async def evaluate(self, expression):
+            if "document.documentElement.outerHTML" in expression:
+                self.markup_reads += 1
+                if unsanitized_rendered_markup == "late_text" and self.markup_reads == 4:
+                    return self.rendered_html + '<p>public-csrf-123456</p>'
+                if unsanitized_rendered_markup == "top":
+                    return self.rendered_html + embedded_html
+                return self.rendered_html
+            if "querySelectorAll('*')" in expression:
+                return False
+            return True
+
+        async def screenshot(self, **kwargs):
+            markup = self.rendered_html
+            if unsanitized_rendered_markup in {"frame", "top"}:
+                markup += embedded_html
+            return ("static screenshot: " + markup).encode()
+
+        async def pdf(self, **kwargs):
+            markup = self.rendered_html
+            if unsanitized_rendered_markup in {"frame", "top"}:
+                markup += embedded_html
+            return ("static pdf: " + markup).encode()
+
+        async def set_viewport_size(self, size):
+            pass
+
+    class Frame:
+        async def evaluate(self, expression):
+            if "document.documentElement.outerHTML" in expression:
+                return embedded_html
+            return False
+
+    class Context(_BrowserContext):
+        def __init__(self, java_script_enabled):
+            super().__init__()
+            self.java_script_enabled = java_script_enabled
+            self.canvas_script_executions = 0
+
+        async def route(self, pattern, handler):
+            self.handler = handler
+
+        async def route_web_socket(self, pattern, handler):
+            pass
+
+        async def new_page(self):
+            return Page(self)
+
+    class Browser:
+        async def new_context(self, **kwargs):
+            context = Context(kwargs.get("java_script_enabled", True))
+            contexts.append(context)
+            return context
+
+        async def close(self):
+            pass
+
+    class Playwright:
+        async def __aenter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kwargs:
+                                   asyncio.sleep(0, result=Browser())))
+
+        async def __aexit__(self, *args):
+            pass
+
+    contexts = []
+    monkeypatch.setitem(sys.modules, "playwright.async_api",
+                        SimpleNamespace(async_playwright=lambda: Playwright()))
+    await capture_browser("https://example.com/", store, "browser", fetcher=Client(),
+                          visual_only=True)
+    assert len(contexts) == 1
+    assert contexts[0].java_script_enabled is False
+    assert contexts[0].canvas_script_executions == 0
+    if unsanitized_rendered_markup:
+        reason = ("incomplete capture" if unsanitized_rendered_markup == "blocked_iframe"
+                  else "sensitive frame")
+        assert f"Browser artifacts omitted for {reason}: example.com" in store.errors
+        assert not list((store.root / "browser").glob("*"))
+        return
+    for name in ("desktop.png", "mobile.png", "page.pdf"):
+        visual = (store.root / "browser" / name).read_bytes()
+        assert b"content:attr(nonce)" in visual
+        assert b"content:attr(data-csrf)" in visual
+        assert b"content:attr(content)" in visual
+        assert b"public-nonce-123456" not in visual
+        assert b"public-csrf-123456" not in visual
+        assert b"public-meta-123456" not in visual
+    assert not (store.root / "browser/rendered.html").exists()
+    assert not (store.root / "browser/page.mhtml").exists()
 
 
 @pytest.mark.asyncio
@@ -852,6 +1311,16 @@ async def test_browser_frame_content_screens_html_entities():
 
 
 @pytest.mark.asyncio
+async def test_browser_frame_screen_withholds_reused_masked_value():
+    class Frame:
+        async def evaluate(self, expression):
+            return '<p>private-csrf-12345&#54;</p>'
+
+    assert await _unsafe_browser_frames(
+        SimpleNamespace(frames=[Frame()]), {b"private-csrf-123456"})
+
+
+@pytest.mark.asyncio
 async def test_browser_response_secret_aborts_before_fulfill():
     context = _BrowserContext()
     route = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/html"},
@@ -862,7 +1331,206 @@ async def test_browser_response_secret_aborts_before_fulfill():
     guard = BrowserRequestGuard(context, "example.com", store, fetch_one=route.fetch)
     await guard.handle(route)
     assert route.aborted and route.fulfilled is None and guard.incomplete
+    assert guard.sensitive_resource
     assert "Chromium resource blocked: sensitive content" in store.errors
+
+
+@pytest.mark.asyncio
+async def test_browser_terminal_set_cookie_is_not_given_to_chromium():
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+
+    class CookieRoute(_BrowserRoute):
+        async def fetch(self, method, url, **kwargs):
+            self.fetched.append({"method": method, "url": url, **kwargs})
+            return self.responses.pop(0)
+
+        async def fulfill(self, **kwargs):
+            await super().fulfill(**kwargs)
+            if "set-cookie" in {key.lower() for key in kwargs["headers"]}:
+                context.cookie_urls.add("https://example.com/app.js")
+
+    page = CookieRoute([_BrowserResponse(200, {"content-type": "text/html",
+                                               "set-cookie": "session=private"},
+                                         b"<h1>Public</h1>")],
+                       context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=page.fetch)
+    await guard.handle(page)
+    assert page.fulfilled
+    assert "set-cookie" not in {key.lower() for key in page.fulfilled["headers"]}
+    asset = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/javascript"},
+                                           b"void 0")], context,
+                          _BrowserRequest(url="https://example.com/app.js"))
+    guard.fetch_one = asset.fetch
+    await guard.handle(asset)
+    assert asset.fulfilled and not asset.aborted and not guard.incomplete
+
+
+@pytest.mark.asyncio
+async def test_browser_blocked_same_host_asset_marks_capture_incomplete():
+    context = _BrowserContext()
+    context.cookie_urls.add("https://example.com/app.js")
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    asset = _BrowserRoute([], context, _BrowserRequest(url="https://example.com/app.js"))
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=asset.fetch)
+    await guard.handle(asset)
+    assert asset.aborted and guard.incomplete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,error", [
+    ("headers", "Chromium request blocked: headers unavailable"),
+    ("redirect", "Chromium request blocked: browser redirect"),
+    ("cookies", "Chromium request blocked: cookies unavailable"),
+    ("request_cap", "Chromium request blocked: request cap"),
+    ("fetch", "Chromium request blocked: fetch failed"),
+    ("size", "Chromium resource blocked: size cap"),
+])
+async def test_browser_failed_same_host_asset_marks_capture_incomplete(failure, error):
+    class HeaderlessRequest(_BrowserRequest):
+        async def all_headers(self):
+            raise RuntimeError("headers unavailable")
+
+    class CookielessContext(_BrowserContext):
+        async def cookies(self, url):
+            raise RuntimeError("cookies unavailable")
+
+    context = CookielessContext() if failure == "cookies" else _BrowserContext()
+    request = (HeaderlessRequest(url="https://example.com/app.css") if failure == "headers"
+               else _BrowserRequest(url="https://example.com/app.css",
+                                    redirected_from=object() if failure == "redirect" else None))
+    response = (_BrowserResponse(None) if failure == "fetch" else
+                _BrowserResponse(200, {"content-length": "4000001"}) if failure == "size" else
+                _BrowserResponse(200, {"content-type": "text/css"}, b"body{}"))
+    asset = _BrowserRoute([response], context, request)
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=asset.fetch)
+    if failure == "request_cap":
+        guard.requests = 60
+    await guard.handle(asset)
+    assert asset.aborted and asset.fulfilled is None
+    assert guard.incomplete
+    assert store.errors == [error]
+
+
+@pytest.mark.asyncio
+async def test_browser_blocked_off_host_asset_keeps_capture_eligible():
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    asset = _BrowserRoute([], context, _BrowserRequest(url="https://cdn.example.net/style.css"))
+    guard = BrowserRequestGuard(context, "example.com", store, fetch_one=asset.fetch)
+    await guard.handle(asset)
+    assert asset.aborted and not asset.fulfilled
+    assert asset.fetched == []
+    assert not guard.incomplete
+
+
+@pytest.mark.asyncio
+async def test_visual_only_browser_accepts_public_nonce_and_csrf_but_not_password():
+    public_html = (b'<html><script nonce="public-nonce-123456" '
+                   b'data-csrf="public-csrf-123456">void 0</script></html>')
+    assert contains_secret(public_html, content_type="text/html")
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    allowed = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/html"}, public_html)],
+                            context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=allowed.fetch, visual_only=True)
+    await guard.handle(allowed)
+    assert allowed.fulfilled and not allowed.aborted
+    assert not guard.incomplete
+
+    unsafe = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/html"},
+                                            public_html + b'<p>password: real-secret-123456</p>')],
+                           context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=unsafe.fetch, visual_only=True)
+    await guard.handle(unsafe)
+    assert unsafe.aborted and unsafe.fulfilled is None and guard.incomplete
+
+    reused = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/html"},
+                                            public_html + b'<p>public-csrf-123456</p>')],
+                           context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=reused.fetch, visual_only=True)
+    await guard.handle(reused)
+    assert reused.aborted and reused.fulfilled is None and guard.incomplete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content_type", ["application/xhtml+xml", None])
+async def test_visual_only_html_navigation_masks_public_metadata_for_accepted_mime(
+        content_type):
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    headers = {"content-type": content_type} if content_type else {}
+    public_html = b'<script data-csrf="public-csrf-123456"></script>'
+    route = _BrowserRoute([_BrowserResponse(200, headers, public_html)],
+                          context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=route.fetch, visual_only=True)
+    await guard.handle(route)
+    assert route.fulfilled and not route.aborted
+    assert b"public-csrf-123456" not in route.fulfilled["body"]
+
+    reused = _BrowserRoute([_BrowserResponse(200, headers,
+                                            public_html + b'<p>public-csrf-123456</p>')],
+                           context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=reused.fetch, visual_only=True)
+    await guard.handle(reused)
+    assert reused.aborted and reused.fulfilled is None and guard.sensitive_resource
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("css_first", [False, True])
+async def test_visual_only_browser_withholds_masked_value_reused_in_css(css_first):
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    html_route = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/html"},
+                                              b'<script data-csrf="private-csrf-123456"></script>')],
+                               context, _BrowserRequest(navigation=True))
+    css_route = _BrowserRoute([_BrowserResponse(200, {"content-type": "text/css"},
+                                             b'p::before {content:"private-csrf-123456"}')],
+                              context, _BrowserRequest(url="https://example.com/style.css"))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=html_route.fetch, visual_only=True)
+    for route in ([css_route, html_route] if css_first else [html_route, css_route]):
+        guard.fetch_one = route.fetch
+        await guard.handle(route)
+    assert guard.incomplete and guard.sensitive_resource
+    assert (html_route.aborted if css_first else css_route.aborted)
+
+
+@pytest.mark.asyncio
+async def test_visual_only_browser_preserves_charset_when_rechecking_prior_css():
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    css_route = _BrowserRoute([_BrowserResponse(
+        200, {"content-type": "text/css; charset=iso-8859-1"},
+        'p::before {content:"café"}'.encode("iso-8859-1"))],
+        context, _BrowserRequest(url="https://example.com/style.css"))
+    html_route = _BrowserRoute([_BrowserResponse(
+        200, {"content-type": "text/html"},
+        b'<script data-csrf="public-csrf-123456"></script>')],
+        context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=css_route.fetch, visual_only=True)
+    await guard.handle(css_route)
+    guard.fetch_one = html_route.fetch
+    await guard.handle(html_route)
+    assert css_route.fulfilled and html_route.fulfilled
+    assert not css_route.aborted and not html_route.aborted
+    assert not guard.incomplete
+    assert b"public-csrf-123456" not in html_route.fulfilled["body"]
 
 
 @pytest.mark.asyncio
@@ -934,6 +1602,7 @@ async def test_browser_resource_limit_aborts_before_fulfill(headers, body):
     await guard.handle(route)
     assert route.aborted
     assert route.fulfilled is None
+    assert guard.incomplete
     assert store.errors == ["Chromium resource blocked: size cap"]
 
 
@@ -1214,6 +1883,159 @@ async def test_linked_page_crawl_honors_robots_disallow(tmp_path):
     assert "https://example.com/about" in fetcher.calls
     assert fetcher.calls[0] == "https://example.com/robots.txt"
     assert json.loads((store.root / "hosts/example.com/crawl.json").read_text())["robots_state"] == "observed"
+
+
+@pytest.mark.asyncio
+async def test_token_html_skips_archive_but_attempts_visual_capture(tmp_path, monkeypatch):
+    from teardown.http_client import FetchResponse
+    from teardown import evidence_capture
+
+    page = ('<html><script nonce="public-nonce-123456" '
+            'data-csrf="public-csrf-123456">void 0</script></html>')
+    calls = []
+
+    class Fetcher:
+        async def get(self, url, **kwargs):
+            return FetchResponse(url=url, final_url=url,
+                                 status=404 if url.endswith('/robots.txt') else 200,
+                                 headers={"content-type": "text/html"},
+                                 text="" if url.endswith('/robots.txt') else page)
+
+    async def fake_capture(url, store, prefix, **kwargs):
+        calls.append((url, kwargs))
+
+    monkeypatch.setattr(evidence_capture, "capture_browser", fake_capture)
+    store = EvidenceStore(tmp_path / "evidence")
+    fetcher = Fetcher()
+    await capture_host("https://example.com/", fetcher, store,
+                       depth=0, max_assets=0)
+    assert calls and calls[0][0] == "https://example.com/"
+    assert calls[0][1]["visual_only"] is True
+    assert calls[0][1]["fetcher"] is fetcher
+    assert not list(store.root.rglob("server.html"))
+    assert "HTML omitted for sensitive content: https://example.com/" in store.errors
+
+
+@pytest.mark.asyncio
+async def test_sensitive_page_with_generic_fetcher_never_creates_live_browser_client(
+        tmp_path, monkeypatch):
+    from teardown.http_client import FetchResponse
+    from teardown import evidence_browser
+
+    class Fetcher:
+        async def get(self, url, **kwargs):
+            return FetchResponse(url=url, final_url=url,
+                                 status=404 if url.endswith("robots.txt") else 200,
+                                 headers={"content-type": "text/html"},
+                                 text='<script nonce="public-nonce-123456"></script>')
+
+    def unexpected_client(**kwargs):
+        raise AssertionError("live browser transport must not be created")
+
+    monkeypatch.setattr(evidence_browser, "HttpClient", unexpected_client)
+    store = EvidenceStore(tmp_path / "evidence")
+    await capture_host("https://example.com/", Fetcher(), store, depth=0, max_assets=0)
+    assert "Chromium capture omitted: browser fetch unavailable" in store.errors
+    assert not list(store.root.rglob("*.png"))
+
+
+@pytest.mark.asyncio
+async def test_visual_only_page_consumes_crawl_page_budget(tmp_path, monkeypatch):
+    from teardown import evidence_capture
+    from teardown.http_client import FetchResponse
+
+    visited = []
+    captures = []
+
+    class Fetcher:
+        async def get(self, url, **kwargs):
+            visited.append(url)
+            if url.endswith("/robots.txt"):
+                return FetchResponse(url=url, final_url=url, status=404, headers={}, text="")
+            if url.endswith("/about"):
+                page = '<p>token="private-value-123456"</p>'
+            elif url.endswith("/contact"):
+                page = "<p>Contact</p>"
+            else:
+                page = '<a href="/about">About</a><a href="/contact">Contact</a>'
+            return FetchResponse(url=url, final_url=url, status=200,
+                                 headers={"content-type": "text/html"}, text=page)
+
+    async def fake_capture(url, store, prefix, **kwargs):
+        captures.append((url, prefix, kwargs.get("visual_only", False)))
+
+    monkeypatch.setattr(evidence_capture, "capture_browser", fake_capture)
+    store = EvidenceStore(tmp_path / "evidence")
+    crawl = await capture_host("https://example.com/", Fetcher(), store,
+                               max_pages=2, max_assets=0)
+
+    assert [url for url, _, _ in captures] == [
+        "https://example.com/", "https://example.com/about"]
+    assert captures[1][2] is True
+    assert "https://example.com/contact" not in visited
+    assert [page["url"] for page in crawl["pages"]] == ["https://example.com/"]
+
+
+@pytest.mark.asyncio
+async def test_visual_capture_status_is_visible_in_manifest_report_and_cli(tmp_path, monkeypatch):
+    from teardown.http_client import FetchResponse
+    from teardown import evidence_capture
+
+    page = '<html><script nonce="public-nonce-123456">void 0</script></html>'
+
+    class Fetcher:
+        async def get(self, url, **kwargs):
+            return FetchResponse(url=url, final_url=url,
+                                 status=404 if url.endswith('/robots.txt') else 200,
+                                 headers={"content-type": "text/html"},
+                                 text="" if url.endswith('/robots.txt') else page)
+
+    async def fake_capture(url, store, prefix, **kwargs):
+        for filename in ("desktop.png", "mobile.png", "page.pdf"):
+            store.save_bytes(f"{prefix}/{filename}", b"visual", sanitize=False)
+
+    monkeypatch.setattr(evidence_capture, "capture_browser", fake_capture)
+    store = EvidenceStore(tmp_path / "evidence")
+    await capture_host("https://example.com/", Fetcher(), store, depth=0, max_assets=0)
+    info = store.finalize()
+    status = {"state": "saved", "files": 3, "reason": ""}
+    assert json.loads((store.root / "manifest.json").read_text())["visual_captures"]["example.com"] == status
+    assert info.visual_captures["example.com"] == status
+    result = ScanResult(root_domain="example.com", evidence=info)
+    assert "Visual capture: saved for example.com" in render_markdown(result)
+    stream = StringIO()
+    CliReporter(stream=stream).summary(result)
+    assert "Visual capture" in stream.getvalue()
+    assert "1/1 hosts" in stream.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_visual_capture_omission_reason_is_visible_without_secrets(tmp_path, monkeypatch):
+    from teardown.http_client import FetchResponse
+    from teardown import evidence_capture
+
+    class Fetcher:
+        async def get(self, url, **kwargs):
+            return FetchResponse(url=url, final_url=url, status=200,
+                                 headers={"content-type": "text/html"},
+                                 text='<script nonce="public-nonce-123456"></script>')
+
+    async def fake_capture(url, store, prefix, **kwargs):
+        store.errors.append("Browser artifacts omitted for sensitive frame: example.com")
+
+    monkeypatch.setattr(evidence_capture, "capture_browser", fake_capture)
+    store = EvidenceStore(tmp_path / "evidence")
+    await capture_host("https://example.com/", Fetcher(), store, depth=0, max_assets=0)
+    info = store.finalize()
+    status = info.visual_captures["example.com"]
+    assert status["state"] == "withheld-sensitive"
+    assert status["reason"] == "Browser artifacts omitted for sensitive frame: example.com"
+    assert status == json.loads((store.root / "manifest.json").read_text())["visual_captures"]["example.com"]
+    result = ScanResult(root_domain="example.com", evidence=info)
+    assert status["reason"] in render_markdown(result)
+    stream = StringIO()
+    CliReporter(stream=stream).summary(result)
+    assert status["reason"] in stream.getvalue()
 
 
 @pytest.mark.asyncio

@@ -87,7 +87,7 @@ evidence/bundle.zip                private evidence archive and manifest
 The Markdown report starts with a deterministic summary, then shows host
 evidence, findings, and a bounded source-map appendix. Local first-party
 bundle and map copies are sanitized and size-limited. The JSON contract is
-defined in [`teardown/models.py`][models] (currently schema 1.7). See
+defined in [`teardown/models.py`][models] (currently schema 1.8). See
 [output and storage][output] for the field and privacy guidance.
 
 ## Compare scans over time
