@@ -1510,6 +1510,30 @@ async def test_visual_only_browser_withholds_masked_value_reused_in_css(css_firs
 
 
 @pytest.mark.asyncio
+async def test_visual_only_browser_preserves_charset_when_rechecking_prior_css():
+    context = _BrowserContext()
+    store = EvidenceStore.__new__(EvidenceStore)
+    store.errors = []
+    css_route = _BrowserRoute([_BrowserResponse(
+        200, {"content-type": "text/css; charset=iso-8859-1"},
+        'p::before {content:"café"}'.encode("iso-8859-1"))],
+        context, _BrowserRequest(url="https://example.com/style.css"))
+    html_route = _BrowserRoute([_BrowserResponse(
+        200, {"content-type": "text/html"},
+        b'<script data-csrf="public-csrf-123456"></script>')],
+        context, _BrowserRequest(navigation=True))
+    guard = BrowserRequestGuard(context, "example.com", store,
+                                fetch_one=css_route.fetch, visual_only=True)
+    await guard.handle(css_route)
+    guard.fetch_one = html_route.fetch
+    await guard.handle(html_route)
+    assert css_route.fulfilled and html_route.fulfilled
+    assert not css_route.aborted and not html_route.aborted
+    assert not guard.incomplete
+    assert b"public-csrf-123456" not in html_route.fulfilled["body"]
+
+
+@pytest.mark.asyncio
 async def test_browser_svg_secret_aborts_before_fulfill():
     context = _BrowserContext()
     route = _BrowserRoute([_BrowserResponse(200, {"content-type": "image/svg+xml"},

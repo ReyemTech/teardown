@@ -133,7 +133,7 @@ class BrowserRequestGuard:
         self.incomplete = False
         self.sensitive_resource = False
         self.masked_values: set[bytes] = set()
-        self._visual_material: list[bytes] = []
+        self._visual_material: list[tuple[bytes, str]] = []
         self._visual_material_bytes = 0
 
     async def handle(self, route) -> None:
@@ -237,13 +237,14 @@ class BrowserRequestGuard:
                 if (self._visual_material_bytes > _MAX_VISUAL_MATERIAL_BYTES
                         or exposes_masked_visual_metadata(body, self.masked_values,
                                                            content_type=content_type)
-                        or any(exposes_masked_visual_metadata(prior, self.masked_values)
-                               for prior in self._visual_material)):
+                        or any(exposes_masked_visual_metadata(
+                            prior_body, self.masked_values, content_type=prior_content_type)
+                            for prior_body, prior_content_type in self._visual_material)):
                     self.incomplete = True
                     self.sensitive_resource = True
                     await block("Chromium resource blocked: sensitive content")
                     return
-                self._visual_material.append(body)
+                self._visual_material.append((body, content_type))
             if len(body) > _MAX_RESOURCE_BYTES:
                 self.incomplete = True
                 await block("Chromium resource blocked: size cap")
