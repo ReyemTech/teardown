@@ -337,6 +337,32 @@ def test_mcp_transport_selection(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_mcp_tools_expose_safety_annotations():
+    fastmcp = pytest.importorskip("fastmcp")
+    from teardown.mcp_server import create_server
+
+    expected = {
+        "teardown_host": (False, False, False, True),
+        "teardown_domain": (False, False, False, True),
+        "enumerate_subdomains": (True, False, True, True),
+        "scan_domain": (False, False, False, True),
+        "diff_scans": (True, False, True, False),
+    }
+    async with fastmcp.Client(create_server(history_enabled=False)) as client:
+        tools = await client.list_tools()
+
+    assert set(expected) == {tool.name for tool in tools}
+    for tool in tools:
+        annotations = tool.annotations
+        assert annotations is not None
+        exposed = annotations.model_dump(by_alias=True)
+        actual = tuple(exposed[key] for key in (
+            "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"))
+        assert all(type(value) is bool for value in actual)
+        assert actual == expected[tool.name]
+
+
+@pytest.mark.asyncio
 async def test_mcp_tools_in_process(monkeypatch):
     fastmcp = pytest.importorskip("fastmcp")
     from teardown.mcp_server import create_server
