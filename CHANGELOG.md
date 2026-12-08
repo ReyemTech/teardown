@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.8.0 (2026-12-08)
+
+### Features
+
+- Annotate MCP tools with safety hints
+  ([`d1bd817`](https://github.com/ReyemTech/teardown/commit/d1bd817fb0f1ee6175b2b39420bee8cd74df9315))
+
+
 ## v0.7.1 (2026-12-04)
 
 ### Bug Fixes
