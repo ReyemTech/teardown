@@ -33,7 +33,8 @@ def create_server(*, history_enabled: bool = True, artifacts_enabled: bool = Tru
                                   evidence_tsa_request=evidence_tsa_request,
                                   evidence_egress_ip=evidence_egress_ip, **kwargs)
 
-    @server.tool
+    @server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                              "idempotentHint": False, "openWorldHint": True})
     async def teardown_host(url: str) -> dict:
         """Collect public frontend signals for one host."""
         result = await stored_scan(url, single=True, active_dns=False, wordlist=None,
@@ -41,7 +42,8 @@ def create_server(*, history_enabled: bool = True, artifacts_enabled: bool = Tru
                                 rate_per_sec=8.0)
         return to_dict(result.hosts[0])
 
-    @server.tool
+    @server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                              "idempotentHint": False, "openWorldHint": True})
     async def teardown_domain(domain: str, max_hosts: int = 25, max_probes: int = 100,
                               active_dns: bool = False, use_subfinder: bool = False) -> dict:
         """Collect a full domain ScanResult; active DNS is opt-in."""
@@ -51,7 +53,8 @@ def create_server(*, history_enabled: bool = True, artifacts_enabled: bool = Tru
                                 use_subfinder=use_subfinder)
         return to_dict(result)
 
-    @server.tool
+    @server.tool(annotations={"readOnlyHint": True, "destructiveHint": False,
+                              "idempotentHint": True, "openWorldHint": True})
     async def enumerate_subdomains(domain: str, use_subfinder: bool = False) -> dict:
         """List in-scope hosts from passive sources without liveness probes."""
         from .cli import _normalize
@@ -63,7 +66,8 @@ def create_server(*, history_enabled: bool = True, artifacts_enabled: bool = Tru
                                                   use_subfinder=use_subfinder)
         return {"hosts": hosts, "enumeration": to_dict(info)}
 
-    @server.tool
+    @server.tool(annotations={"readOnlyHint": False, "destructiveHint": False,
+                              "idempotentHint": False, "openWorldHint": True})
     async def scan_domain(domain: str, single: bool = False, max_hosts: int = 25,
                           max_probes: int = 100) -> dict:
         """Collect public frontend signals for a domain with bounded passive scanning."""
@@ -72,7 +76,8 @@ def create_server(*, history_enabled: bool = True, artifacts_enabled: bool = Tru
                                 concurrency=10, rate_per_sec=8.0)
         return to_dict(result)
 
-    @server.tool
+    @server.tool(annotations={"readOnlyHint": True, "destructiveHint": False,
+                              "idempotentHint": True, "openWorldHint": False})
     def diff_scans(old: dict, new: dict) -> dict:
         """Compare two ScanResult JSON objects by normalized host signals."""
         from .diff import diff_results
